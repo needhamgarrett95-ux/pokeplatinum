@@ -556,6 +556,16 @@ static const UnkStruct_020EDF0C Unk_020EE0D8 = {
     sub_020633EC
 };
 
+// Visible wild Pokemon wander: same family as MOVEMENT_TYPE_WANDER_AROUND
+// (unk_00 0x3), but the step function refuses non-grass destination tiles.
+static const UnkStruct_020EDF0C sWildWanderMovement = {
+    0x3,
+    WildWander_Init,
+    WildWander_Step,
+    sub_020633E8,
+    sub_020633EC
+};
+
 const UnkStruct_020EDF0C *const Unk_020EE3A8[] = {
     &Unk_020EDF0C,
     &Unk_020EDE58,
@@ -624,7 +634,8 @@ const UnkStruct_020EDF0C *const Unk_020EE3A8[] = {
     &Unk_020EE088,
     &Unk_020EE09C,
     &Unk_020EE0D8,
-    &Unk_020EE2B8
+    &Unk_020EE2B8,
+    &sWildWanderMovement
 };
 
 BOOL (*const *const gMovementActionFuncs[MAX_MOVEMENT_ACTION])(MapObject *) = {

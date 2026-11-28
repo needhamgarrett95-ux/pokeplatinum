@@ -462,6 +462,7 @@ Overlay overlay5
 	Object src/overlay005/fieldmap.c
 	Object src/overlay005/ov5_021D1A94.c
 	Object src/overlay005/field_control.c
+	Object src/overlay005/visible_wild_spawner.c
 	Object src/overlay005/sprite_resource_manager.c
 	Object src/overlay005/map_prop_animation.c
 	Object src/overlay005/ov5_021D431C.c

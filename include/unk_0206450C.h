@@ -21,6 +21,8 @@ void sub_02064638(MapObject *param0);
 void sub_02064648(MapObject *param0);
 void sub_02064658(MapObject *param0);
 void sub_02064690(MapObject *param0);
+void WildWander_Init(MapObject *mapObj);
+void WildWander_Step(MapObject *mapObj);
 void sub_02064918(MapObject *param0);
 void sub_0206493C(MapObject *param0);
 void sub_02064948(MapObject *param0);

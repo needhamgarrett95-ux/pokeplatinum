@@ -19,6 +19,7 @@
 #include "overlay005/model_attributes.h"
 #include "overlay005/ov5_021EAFA4.h"
 #include "overlay005/signpost.h"
+#include "overlay005/visible_wild_spawner.h"
 #include "overlay056/struct_ov56_02256468_decl.h"
 #include "overlay066/struct_ov66_0222DCE0_sub1.h"
 #include "underground/struct_underground_top_screen_context_decl.h"
@@ -105,6 +106,7 @@ typedef struct FieldSystem_t {
     int mapLoadType;
     const MapLoadMode *mapLoadMode;
     FieldWildBattleMetadata wildBattleMetadata;
+    VisibleWildSpawner *visibleWildSpawner;
     UnionRoomManager *unionRoomMan;
     UnkStruct_0205C22C *unk_80;
     UnkStruct_ov56_02256468 *unk_84;

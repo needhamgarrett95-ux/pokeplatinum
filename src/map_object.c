@@ -2338,7 +2338,7 @@ static int ObjectEvent_GetHiddenFlagNoScript(const ObjectEvent *objectEvent)
 
 static const UnkStruct_020EDF0C *sub_0206320C(u32 param0)
 {
-    GF_ASSERT(param0 < 0x44);
+    GF_ASSERT(param0 < 0x45);
     return Unk_020EE3A8[param0];
 }
 

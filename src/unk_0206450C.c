@@ -11,9 +11,11 @@
 
 #include "map_object.h"
 #include "map_object_move.h"
+#include "map_tile_behavior.h"
 #include "math_util.h"
 #include "player_avatar.h"
 #include "player_move.h"
+#include "terrain_collision_manager.h"
 #include "trainer_encounter.h"
 #include "unk_020655F4.h"
 
@@ -337,6 +339,105 @@ void sub_02064690(MapObject *mapObj)
                     v1->unk_00 = 0;
                     break;
                 }
+            }
+        }
+
+        v0 = MovementAction_TurnActionTowardsDir(v0, v1->unk_08);
+
+        sub_02065668(mapObj, v0);
+        sub_02062D04(mapObj);
+
+        v1->unk_00++;
+    case 4:
+        if (sub_020658DC(mapObj) == 0) {
+            break;
+        }
+
+        sub_02062D10(mapObj);
+        v1->unk_00 = 0;
+    }
+}
+
+// Movement init for MOVEMENT_TYPE_WILD_WANDER. Same as sub_02064628 (the
+// MOVEMENT_TYPE_WANDER_AROUND init): walk at normal speed, pick from all
+// four directions, no movement-range check.
+void WildWander_Init(MapObject *mapObj)
+{
+    sub_02064668(mapObj, 0xc, 11, 0);
+}
+
+// Movement step for MOVEMENT_TYPE_WILD_WANDER. A copy of sub_02064690 (the
+// MOVEMENT_TYPE_WANDER_AROUND step) with one added test: the destination
+// tile must be tall grass, so visible wilds wander only on grass and never
+// stray onto paths, roads, or bridges.
+void WildWander_Step(MapObject *mapObj)
+{
+    int v0;
+    UnkStruct_02064668 *v1 = sub_02062A78(mapObj);
+
+    switch (v1->unk_00) {
+    case 0:
+        sub_02062D10(mapObj);
+        MapObject_SetEndMovementOff(mapObj);
+
+        v0 = MapObject_GetFacingDir(mapObj);
+        v0 = MovementAction_TurnActionTowardsDir(v0, MOVEMENT_ACTION_FACE_NORTH);
+
+        sub_02065668(mapObj, v0);
+
+        v1->unk_00++;
+        break;
+    case 1:
+        if (sub_020658DC(mapObj) == 0) {
+            break;
+        }
+
+        v1->unk_02 = sub_0206530C(Unk_020EEA88, -1);
+        v1->unk_00++;
+    case 2:
+        v1->unk_02--;
+
+        if (v1->unk_02) {
+            break;
+        }
+
+        v1->unk_00++;
+    case 3:
+        v0 = sub_02065330(v1->unk_0C, -1);
+        MapObject_TryFaceAndTurn(mapObj, v0);
+
+        if (v1->unk_04 == 1) {
+            if (sub_0206489C(mapObj, v0) == 0) {
+                v1->unk_00 = 0;
+                break;
+            }
+        }
+
+        {
+            u32 v2 = sub_02063EBC(mapObj, v0);
+
+            if (v2 != 0) {
+                if (v1->unk_04 == 2) {
+                    if (v2 & (1 << 0)) {
+                        v1->unk_00 = 0;
+                        break;
+                    }
+                } else {
+                    v1->unk_00 = 0;
+                    break;
+                }
+            }
+        }
+
+        {
+            int destX = MapObject_GetX(mapObj) + MapObject_GetDxFromDir(v0);
+            int destZ = MapObject_GetZ(mapObj) + MapObject_GetDzFromDir(v0);
+            FieldSystem *fieldSystem = MapObject_FieldSystem(mapObj);
+            u8 destBehavior = TerrainCollisionManager_GetTileBehavior(fieldSystem, destX, destZ);
+
+            if (!TileBehavior_IsTallGrass(destBehavior) && !TileBehavior_IsVeryTallGrass(destBehavior)) {
+                v1->unk_00 = 0;
+                break;
             }
         }
 
