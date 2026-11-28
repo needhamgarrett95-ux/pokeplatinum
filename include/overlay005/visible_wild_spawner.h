@@ -33,6 +33,14 @@
 // reuse path in MapObjectMan_AddMapObjectFromHeader.
 #define VISIBLE_WILD_FIRST_LOCAL_ID 200
 
+// LocalID for the stepped-out lead Pokemon (Phase B). Wilds use 200-205,
+// so 210 is the next free slot in that reserved range.
+#define VISIBLE_WILD_LEAD_LOCAL_ID 210
+
+// Frames of the beat in the intro task between the lead stepping out and
+// the battle handoff (Phase B).
+#define VISIBLE_WILD_INTRO_BEAT_FRAMES 30
+
 typedef struct VisibleWild {
     BOOL active;
     BOOL triggered;
@@ -53,6 +61,10 @@ typedef struct VisibleWildSpawner {
     VisibleWild wilds[VISIBLE_WILD_MAX_COUNT];
     u16 liveCount;
     u16 spawnCooldownFrames;
+    BOOL suspended; // TRUE from trigger until the post-battle hook resumes the tick
+    BOOL battleActive; // TRUE while a visible-wild battle (intro + battle) is in progress
+    int foughtWildIndex; // index into wilds[] of the wild being fought, -1 when none
+    MapObject *leadMapObj; // the stepped-out lead, NULL when none is out
 } VisibleWildSpawner;
 
 VisibleWildSpawner *VisibleWildSpawner_New(FieldSystem *fieldSystem);
@@ -69,5 +81,6 @@ BOOL VisibleWildSpawner_IsActive(FieldSystem *fieldSystem);
 BOOL VisibleWildSpawner_CheckTrigger(VisibleWildSpawner *spawner);
 void VisibleWildSpawner_OnWildTriggered(VisibleWildSpawner *spawner, VisibleWild *wild);
 void VisibleWildSpawner_TriggerWildByMapObject(VisibleWildSpawner *spawner, const MapObject *mapObj);
+void VisibleWildSpawner_OnBattleEnded(VisibleWildSpawner *spawner, int resultMask);
 
 #endif // POKEPLATINUM_VISIBLE_WILD_SPAWNER_H

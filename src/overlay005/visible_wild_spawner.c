@@ -60,6 +60,7 @@ VisibleWildSpawner *VisibleWildSpawner_New(FieldSystem *fieldSystem)
 
     memset(spawner, 0, sizeof(VisibleWildSpawner));
     spawner->fieldSystem = fieldSystem;
+    spawner->foughtWildIndex = -1;
     spawner->task = SysTask_Start(VisibleWildSpawner_Task, spawner, 5);
 
     if (spawner->task == NULL) {
@@ -82,6 +83,13 @@ void VisibleWildSpawner_Delete(VisibleWildSpawner *spawner)
 
     VisibleWildSpawner_DespawnAll(spawner);
 
+    // The lead dies with the spawner even if a path deletes the spawner
+    // without deleting all map objects first.
+    if (spawner->leadMapObj != NULL) {
+        MapObject_Delete(spawner->leadMapObj);
+        spawner->leadMapObj = NULL;
+    }
+
     if (spawner->task != NULL) {
         SysTask_Done(spawner->task);
         spawner->task = NULL;
@@ -94,6 +102,13 @@ void VisibleWildSpawner_Task(SysTask *task, void *param)
 {
     VisibleWildSpawner *spawner = param;
     FieldSystem *fieldSystem = spawner->fieldSystem;
+
+    // Suspended while a visible-wild battle (intro + battle) is in progress:
+    // no lifetimes tick down, no new wilds spawn, and no second trigger can
+    // fire. Cleared only by VisibleWildSpawner_OnBattleEnded.
+    if (spawner->suspended) {
+        return;
+    }
 
     if (fieldSystem == NULL || fieldSystem->playerAvatar == NULL) {
         return;
@@ -427,6 +442,32 @@ void VisibleWildSpawner_TriggerWildByMapObject(VisibleWildSpawner *spawner, cons
     if (wild != NULL) {
         VisibleWildSpawner_OnWildTriggered(spawner, wild);
     }
+}
+
+// Called from FieldTask_WildEncounter state 4 after a visible-wild battle
+// ends in a win, a run, or a capture. (The lose path blackouts and tears
+// the map down instead, so it never reaches here.) resultMask is passed
+// for future use; win, run, and capture all remove the fought wild.
+void VisibleWildSpawner_OnBattleEnded(VisibleWildSpawner *spawner, int resultMask)
+{
+    (void)resultMask;
+
+    if (spawner == NULL || !spawner->battleActive) {
+        return;
+    }
+
+    if (spawner->foughtWildIndex >= 0 && spawner->foughtWildIndex < VISIBLE_WILD_MAX_COUNT) {
+        VisibleWildSpawner_Despawn(spawner, spawner->foughtWildIndex);
+    }
+
+    if (spawner->leadMapObj != NULL) {
+        MapObject_Delete(spawner->leadMapObj);
+        spawner->leadMapObj = NULL;
+    }
+
+    spawner->battleActive = FALSE;
+    spawner->foughtWildIndex = -1;
+    spawner->suspended = FALSE; // resume the tick last
 }
 
 static BOOL VisibleWildSpawner_IsTileValidForSpawn(VisibleWildSpawner *spawner, int x, int z)
