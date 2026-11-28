@@ -17,6 +17,7 @@
 #include "overlay005/map_name_popup.h"
 #include "overlay005/ov5_021E135C.h"
 #include "overlay005/save_info_window.h"
+#include "overlay005/visible_wild_spawner.h"
 #include "overlay005/struct_ov5_021D432C_decl.h"
 #include "overlay006/field_warp.h"
 #include "overlay006/hm_cut_in.h"
@@ -352,10 +353,21 @@ static void FieldMapChange_CreateObjects(FieldSystem *fieldSystem)
 
     sub_0203A418(fieldSystem);
     MapObjectMan_StopAllMovement(fieldSystem->mapObjMan);
+
+    if (fieldSystem->location->mapHeaderID == MAP_HEADER_ROUTE_201) {
+        fieldSystem->visibleWildSpawner = VisibleWildSpawner_New(fieldSystem);
+    } else {
+        fieldSystem->visibleWildSpawner = NULL;
+    }
 }
 
 static void FieldMapChange_DeleteObjects(FieldSystem *fieldSystem)
 {
+    if (fieldSystem->visibleWildSpawner != NULL) {
+        VisibleWildSpawner_Delete(fieldSystem->visibleWildSpawner);
+        fieldSystem->visibleWildSpawner = NULL;
+    }
+
     PlayerAvatar_Free(fieldSystem->playerAvatar);
     MapObjectMan_DeleteAll(fieldSystem->mapObjMan);
     MapObjectMan_Delete(fieldSystem->mapObjMan);
@@ -373,6 +385,12 @@ static void FieldMapChange_LoadObjects(FieldSystem *fieldSystem)
     fieldSystem->playerAvatar = PlayerAvatar_NewLoad(fieldSystem->mapObjMan, playerData, gender);
 
     MapObjectMan_StopAllMovement(fieldSystem->mapObjMan);
+
+    if (fieldSystem->location->mapHeaderID == MAP_HEADER_ROUTE_201) {
+        fieldSystem->visibleWildSpawner = VisibleWildSpawner_New(fieldSystem);
+    } else {
+        fieldSystem->visibleWildSpawner = NULL;
+    }
 }
 
 static void FieldMapChange_InitTerrainCollisionManager(FieldSystem *fieldSystem)

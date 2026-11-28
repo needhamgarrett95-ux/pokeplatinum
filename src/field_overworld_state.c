@@ -7,6 +7,8 @@
 
 #include "field/field_system.h"
 
+#include "overlay005/visible_wild_spawner.h"
+
 #include "location.h"
 #include "map_object.h"
 #include "overworld_map_history.h"
@@ -142,6 +144,17 @@ FieldOverworldSave *SaveData_GetFieldOverworldSave(SaveData *saveData)
 
 void FieldSystem_SaveObjects(FieldSystem *fieldSystem)
 {
+    // Visible wilds are ambient, not owned: despawn them before saving so
+    // no wild is ever written into the save as an ordinary map object (the
+    // save struct has no species, level, shiny, or lifetime fields, so a
+    // saved wild would reload as a record-less orphan). The spawner starts
+    // empty on load and spawns a fresh set. This hook covers every caller
+    // of FieldSystem_SaveObjects: the menu save path and the save script
+    // command.
+    if (fieldSystem->visibleWildSpawner != NULL) {
+        VisibleWildSpawner_DespawnAll(fieldSystem->visibleWildSpawner);
+    }
+
     MapObjectSave *mapObjSave = ((FieldOverworldSave *)SaveData_GetFieldOverworldSave(fieldSystem->saveData))->unk_00;
     MapObjectMan_SaveAll(fieldSystem, fieldSystem->mapObjMan, mapObjSave, 64);
 }
