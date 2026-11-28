@@ -3,6 +3,7 @@
 #include <nitro.h>
 #include <string.h>
 
+#include "constants/battle.h"
 #include "constants/heap.h"
 #include "constants/fieldmap.h"
 #include "constants/map_object.h"
@@ -14,8 +15,12 @@
 
 #include "field/field_system.h"
 
+#include "overlay005/ov5_021F5A10.h"
 #include "overlay006/wild_encounters.h"
 
+#include "encounter.h"
+#include "field_battle_data_transfer.h"
+#include "field_task.h"
 #include "heap.h"
 #include "inlines.h"
 #include "map_header.h"
@@ -24,7 +29,10 @@
 #include "map_object_move.h"
 #include "map_tile_behavior.h"
 #include "math_util.h"
+#include "overworld_anim_manager.h"
 #include "player_avatar.h"
+#include "pokeradar.h"
+#include "sound_playback.h"
 #include "sys_task.h"
 #include "system.h"
 #include "terrain_collision_manager.h"
@@ -398,10 +406,114 @@ BOOL VisibleWildSpawner_CheckTrigger(VisibleWildSpawner *spawner)
     return TRUE;
 }
 
-// Phase A trigger handoff (stub). The wild turns to face the player and is
-// frozen in place; its species, level, and shiny personality stay in its
-// record for the on-map battle phase to read. The battle phase replaces
-// this stub body with the real handoff. No battle, HUD, or catch code here.
+// Phase B intro sequence (no lead yet — Step 4). States:
+// 0 — wild faces the player, player faces the wild, "!" emote + cry, poll
+//     the emote until done.
+// 1 — lead step-out (not implemented yet); advances immediately.
+// 2 — the beat: hold both Pokemon on screen for VISIBLE_WILD_INTRO_BEAT_FRAMES.
+// 3 — hand off to the standard wild battle with the exact pre-rolled wild.
+BOOL FieldTask_VisibleWildIntro(FieldTask *task)
+{
+    FieldSystem *fieldSystem = FieldTask_GetFieldSystem(task);
+    VisibleWildIntro *intro = FieldTask_GetEnv(task);
+    int *state = FieldTask_GetState(task);
+    VisibleWildSpawner *spawner = intro->spawner;
+    VisibleWild *wild = &spawner->wilds[intro->wildIndex];
+
+    switch (*state) {
+    case 0:
+        if (intro->exclaimAnim == NULL) {
+            // First call in this state: face, "!", cry. The emote is
+            // started once and polled on later calls.
+            int playerX = PlayerAvatar_GetXPos(fieldSystem->playerAvatar);
+            int playerZ = PlayerAvatar_GetZPos(fieldSystem->playerAvatar);
+            int dirToWild;
+            int dirToPlayer;
+
+            if (wild->x > playerX) {
+                dirToWild = DIR_EAST;
+                dirToPlayer = DIR_WEST;
+            } else if (wild->x < playerX) {
+                dirToWild = DIR_WEST;
+                dirToPlayer = DIR_EAST;
+            } else if (wild->z > playerZ) {
+                dirToWild = DIR_SOUTH;
+                dirToPlayer = DIR_NORTH;
+            } else {
+                dirToWild = DIR_NORTH;
+                dirToPlayer = DIR_SOUTH;
+            }
+
+            MapObject_TryFaceAndTurn(wild->mapObj, dirToPlayer);
+
+            // Turn the player to face the wild too. This only writes the
+            // avatar map object's facing/moving direction (the same fields
+            // the avatar system itself reads), and movement is paused, so
+            // it does not fight the avatar system; the Step 5 playtest
+            // still needs to confirm the turn reads on screen.
+            if (PlayerAvatar_GetFacingDir(fieldSystem->playerAvatar) != dirToWild) {
+                MapObject_TryFaceAndTurn(PlayerAvatar_GetMapObject(fieldSystem->playerAvatar),
+                    dirToWild);
+            }
+
+            intro->exclaimAnim = ov5_021F5D8C(wild->mapObj, 0, 1, 0);
+            Sound_PlayPokemonCry(wild->species, 0);
+
+            if (intro->exclaimAnim == NULL) {
+                (*state)++;
+            }
+
+            return FALSE;
+        }
+
+        if (ov5_021F5C4C(intro->exclaimAnim) != 1) {
+            return FALSE;
+        }
+
+        OverworldAnimManager_Finish(intro->exclaimAnim);
+        intro->exclaimAnim = NULL;
+        (*state)++;
+        break;
+
+    case 1:
+        // No lead yet (Step 4); advance immediately.
+        (*state)++;
+        break;
+
+    case 2:
+        intro->delayFrames++;
+
+        if (intro->delayFrames >= VISIBLE_WILD_INTRO_BEAT_FRAMES) {
+            (*state)++;
+        }
+
+        break;
+
+    case 3: {
+        // Stash the lead (NULL for now) on the spawner, then free the env
+        // BEFORE the jump: FieldTask_InitJump replaces the task env without
+        // freeing the old one.
+        spawner->leadMapObj = intro->leadMapObj;
+        Heap_Free(intro);
+
+        FieldBattleDTO *dto = FieldBattleDTO_New(HEAP_ID_FIELD2, BATTLE_TYPE_WILD_MON);
+
+        FieldBattleDTO_Init(dto, fieldSystem);
+        RadarChain_Clear(fieldSystem->chain);
+        CreateWildMon_ScriptedWithPersonality(fieldSystem, wild->species, wild->level, wild->personality,
+            dto);
+        Encounter_StartVsWild(fieldSystem, task, dto);
+        break;
+    }
+    }
+
+    return FALSE;
+}
+
+// Phase B trigger handoff. Guards against a running FieldTask (a wild can
+// step toward the player while a script task runs), freezes the world
+// immediately, suspends the spawner, records the fight, and starts the
+// intro FieldTask, which owns all presentation from here on.
 void VisibleWildSpawner_OnWildTriggered(VisibleWildSpawner *spawner, VisibleWild *wild)
 {
     if (spawner == NULL || spawner->fieldSystem == NULL || spawner->fieldSystem->playerAvatar == NULL) {
@@ -413,23 +525,44 @@ void VisibleWildSpawner_OnWildTriggered(VisibleWildSpawner *spawner, VisibleWild
     }
 
     FieldSystem *fieldSystem = spawner->fieldSystem;
-    int playerX = PlayerAvatar_GetXPos(fieldSystem->playerAvatar);
-    int playerZ = PlayerAvatar_GetZPos(fieldSystem->playerAvatar);
-    int dir;
 
-    if (playerX > wild->x) {
-        dir = DIR_EAST;
-    } else if (playerX < wild->x) {
-        dir = DIR_WEST;
-    } else if (playerZ > wild->z) {
-        dir = DIR_SOUTH;
-    } else {
-        dir = DIR_NORTH;
+    // Guard: FieldSystem_CreateTask asserts no task is running. If one is,
+    // return without setting triggered; the wild stays live and re-triggers
+    // on its next step attempt or when the player moves.
+    if (FieldSystem_IsRunningTask(fieldSystem)) {
+        return;
     }
 
-    MapObject_TryFaceAndTurn(wild->mapObj, dir);
-    MapObject_SetPauseMovementOn(wild->mapObj);
+    int wildIndex = -1;
+
+    for (int i = 0; i < VISIBLE_WILD_MAX_COUNT; i++) {
+        if (&spawner->wilds[i] == wild) {
+            wildIndex = i;
+            break;
+        }
+    }
+
+    if (wildIndex == -1) {
+        return;
+    }
+
+    VisibleWildIntro *intro = Heap_Alloc(HEAP_ID_FIELD2, sizeof(VisibleWildIntro));
+
+    if (intro == NULL) {
+        return;
+    }
+
+    memset(intro, 0, sizeof(VisibleWildIntro));
+    intro->spawner = spawner;
+    intro->wildIndex = wildIndex;
+
+    MapObjectMan_PauseAllMovement(fieldSystem->mapObjMan);
+    spawner->suspended = TRUE;
+    spawner->battleActive = TRUE;
+    spawner->foughtWildIndex = wildIndex;
     wild->triggered = TRUE;
+
+    FieldSystem_CreateTask(fieldSystem, FieldTask_VisibleWildIntro, intro);
 }
 
 // Called by the wild movement step when a wild tries to step onto the

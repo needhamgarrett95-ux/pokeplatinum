@@ -6,6 +6,8 @@
 #include "struct_decls/map_object.h"
 
 #include "field/field_system_decl.h"
+#include "field_task.h"
+#include "overworld_anim_manager.h"
 #include "sys_task.h"
 
 // Visible wild Pokemon on Route 201 (Phase A). One spawner exists per map
@@ -66,6 +68,17 @@ typedef struct VisibleWildSpawner {
     int foughtWildIndex; // index into wilds[] of the wild being fought, -1 when none
     MapObject *leadMapObj; // the stepped-out lead, NULL when none is out
 } VisibleWildSpawner;
+
+typedef struct VisibleWildIntro {
+    VisibleWildSpawner *spawner;
+    int wildIndex;
+    MapObject *leadMapObj; // NULL until spawned, NULL if no lead
+    OverworldAnimManager *exclaimAnim; // NULL until started
+    int delayFrames; // beat counter
+    BOOL leadStepStarted;
+} VisibleWildIntro;
+
+BOOL FieldTask_VisibleWildIntro(FieldTask *task);
 
 VisibleWildSpawner *VisibleWildSpawner_New(FieldSystem *fieldSystem);
 void VisibleWildSpawner_Delete(VisibleWildSpawner *spawner);
