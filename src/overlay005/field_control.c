@@ -259,24 +259,6 @@ BOOL FieldInput_Process(const FieldInput *input, FieldSystem *fieldSystem)
         int validInteraction;
         MapObject *object;
 
-        // Phase A: pressing A while facing a live visible wild triggers the
-        // wild handoff instead of the generic object interaction. Wilds
-        // have no script, so the generic path would do nothing with the
-        // press, and it must never run a script on a wild object. This
-        // check runs first and consumes the press even if the wild was
-        // already triggered (the battle phase owns it from there).
-        if (VisibleWildSpawner_IsActive(fieldSystem)) {
-            VisibleWild *facingWild = VisibleWildSpawner_GetFacingWild(fieldSystem->visibleWildSpawner);
-
-            if (facingWild != NULL) {
-                if (!facingWild->triggered) {
-                    VisibleWildSpawner_OnWildTriggered(fieldSystem->visibleWildSpawner, facingWild);
-                }
-
-                return TRUE;
-            }
-        }
-
         if (PersistedMapFeatures_IsCurrentDynamicMap(fieldSystem, DYNAMIC_MAP_FEATURES_DISTORTION_WORLD) == TRUE) {
             validInteraction = Field_DistortionInteract(fieldSystem, &object);
         } else {
