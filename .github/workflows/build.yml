@@ -36,6 +36,13 @@ jobs:
       - name: Build Repo
         run: make check
 
+      - name: Upload built ROM
+        uses: actions/upload-artifact@v7
+        with:
+          name: pokeplatinum-us-nds-${{ github.run_id }}
+          path: ${{ env.BUILD }}/pokeplatinum.us.nds
+          retention-days: 7
+
       - name: Checkout xMAP
         if: ${{ github.event_name == 'push' }}
         uses: actions/checkout@v6
