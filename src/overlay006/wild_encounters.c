@@ -1236,6 +1236,116 @@ void CreateWildMon_Scripted(FieldSystem *fieldSystem, u16 species, u8 level, Fie
     return;
 }
 
+// Rolls one grass encounter from the current map's table, reusing the same
+// table building, replacement, ability, and veto rules as a step-based random
+// encounter, but without starting a battle. Returns FALSE when the roll is
+// vetoed (Repel or lead ability) or the rolled slot is empty. When shiny,
+// *personality holds the shiny personality rolled for this trainer; it is 0
+// otherwise.
+BOOL WildEncounters_RollGrassEncounter(FieldSystem *fieldSystem, u16 *species, u8 *level, BOOL *isShiny, u32 *personality)
+{
+    EncounterSlot encounterTable[MAX_GRASS_ENCOUNTERS];
+    WildEncounters_FieldParams encounterFieldParams;
+    WildEncounters *encounterData;
+    Pokemon *firstPartyMon;
+    Party *party;
+    u8 encounterSlot;
+    u8 wildLevel;
+    BOOL forcedSlot;
+
+    *species = SPECIES_NONE;
+    *level = 0;
+    *isShiny = FALSE;
+    *personality = 0;
+
+    encounterData = MapHeaderData_GetWildEncounters(fieldSystem);
+    party = SaveData_GetParty(fieldSystem->saveData);
+    firstPartyMon = Party_GetPokemonBySlotIndex(party, 0);
+
+    InitEncounterFieldParams(fieldSystem, firstPartyMon, encounterData, &encounterFieldParams);
+
+    if (!SpecialEncounter_RepelStepsEmpty(SaveData_GetSpecialEncounters(fieldSystem->saveData))) {
+        Pokemon *firstLiveMon = Party_FindFirstEligibleBattler(party);
+        encounterFieldParams.repelActive = TRUE;
+        encounterFieldParams.firstBattlerLevel = Pokemon_GetValue(firstLiveMon, MON_DATA_LEVEL, NULL);
+    }
+
+    for (int i = 0; i < MAX_GRASS_ENCOUNTERS; i++) {
+        encounterTable[i].species = encounterData->grassEncounters.encounters[i].species;
+        encounterTable[i].maxLevel = encounterData->grassEncounters.encounters[i].level;
+        encounterTable[i].minLevel = encounterData->grassEncounters.encounters[i].level;
+    }
+
+    BOOL nationalDexObtained = Pokedex_IsNationalDexObtained(SaveData_GetPokedex(FieldSystem_GetSaveData(fieldSystem)));
+
+    WildEncounters_ReplaceTimedEncounters(encounterData, &encounterTable[2].species, &encounterTable[3].species);
+    WildEncounters_ReplaceSwarmEncounters(fieldSystem, encounterData, &encounterTable[0].species, &encounterTable[1].species);
+    WildEncounters_ReplaceTrophyGardenEncounters(fieldSystem, nationalDexObtained, &encounterTable[6].species, &encounterTable[7].species);
+    WildEncounters_ReplaceDualSlotEncounters(encounterData, nationalDexObtained, &encounterTable[8].species, &encounterTable[9].species);
+
+    forcedSlot = TryGetSlotForTypeMatchAbility(firstPartyMon, &encounterFieldParams, encounterTable, MAX_GRASS_ENCOUNTERS, TYPE_STEEL, ABILITY_MAGNET_PULL, &encounterSlot);
+
+    if (!forcedSlot) {
+        forcedSlot = TryGetSlotForTypeMatchAbility(firstPartyMon, &encounterFieldParams, encounterTable, MAX_GRASS_ENCOUNTERS, TYPE_ELECTRIC, ABILITY_STATIC, &encounterSlot);
+
+        if (!forcedSlot) {
+            encounterSlot = GetGroundEncounterSlot();
+        }
+    }
+
+    encounterSlot = TryFindHigherLevelSlot(encounterTable, &encounterFieldParams, encounterSlot);
+    wildLevel = encounterTable[encounterSlot].maxLevel;
+
+    if (FirstMonAbilityPreventsEncounter(&encounterFieldParams, firstPartyMon, wildLevel)) {
+        return FALSE;
+    }
+
+    if (RepelPreventsEncounter(wildLevel, &encounterFieldParams) == TRUE) {
+        return FALSE;
+    }
+
+    if (encounterTable[encounterSlot].species == SPECIES_NONE) {
+        return FALSE;
+    }
+
+    *species = encounterTable[encounterSlot].species;
+    *level = wildLevel;
+
+    if (LCRNG_RandMod(8192) == 0) {
+        *isShiny = TRUE;
+        *personality = Pokemon_FindShinyPersonality(encounterFieldParams.trainerID);
+    }
+
+    return TRUE;
+}
+
+// Same as CreateWildMon_Scripted, but builds the exact mon the spawner
+// pre-rolled: when personality is nonzero the wild was rolled shiny, so the
+// mon is created with that stored shiny personality instead of a fresh
+// random one. (The Cute Charm / Synchronize re-roll in
+// CreateWildMonShinyWithGenderOrNature is not applied on this path.)
+void CreateWildMon_ScriptedWithPersonality(FieldSystem *fieldSystem, u16 species, u8 level, u32 personality, FieldBattleDTO *battleParams)
+{
+    if (personality != 0) {
+        Party *playerParty = SaveData_GetParty(fieldSystem->saveData);
+        Pokemon *firstPartyMon = Party_GetPokemonBySlotIndex(playerParty, 0);
+
+        WildEncounters_FieldParams encounterFieldParams;
+        InitEncounterFieldParams(fieldSystem, firstPartyMon, NULL, &encounterFieldParams);
+
+        Pokemon *newEncounter = Pokemon_New(HEAP_ID_FIELD2);
+        Pokemon_Init(newEncounter);
+        Pokemon_InitWith(newEncounter, species, level, INIT_IVS_RANDOM, TRUE, personality, OTID_SET, encounterFieldParams.trainerID);
+
+        GF_ASSERT(AddWildMonToParty(1, &encounterFieldParams, newEncounter, battleParams));
+        Heap_Free(newEncounter);
+    } else {
+        CreateWildMon_Scripted(fieldSystem, species, level, battleParams);
+    }
+
+    return;
+}
+
 BOOL WildEncounters_TileHasEncounterRate(FieldSystem *fieldSystem, u8 tileBehavior)
 {
     int encounterRate = 0;
