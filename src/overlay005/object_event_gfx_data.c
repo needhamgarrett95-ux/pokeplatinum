@@ -567,6 +567,9 @@ const ObjectEventGfxRendererEntry gObjectEventGfxRenderersTable[] = {
     OBJ_EVENT_RENDERER(UNUSED_BIG_MAN_4,                      &Unk_ov5_021FAFD8),
     OBJ_EVENT_RENDERER(UNUSED_BIG_MAN_5,                      &Unk_ov5_021FAFD8),
     OBJ_EVENT_RENDERER(STARLY,                                &Unk_ov5_021FB078),
+    OBJ_EVENT_RENDERER(BIDOOF,                                &Unk_ov5_021FB078),
+    OBJ_EVENT_RENDERER(SHINX,                                 &Unk_ov5_021FB078),
+    OBJ_EVENT_RENDERER(KRICKETOT,                             &Unk_ov5_021FB078),
     OBJ_EVENT_RENDERER(BRIEFCASE,                             &Unk_ov5_021FB0A0),
     OBJ_EVENT_RENDERER(MAID,                                  &Unk_ov5_021FAFD8),
     OBJ_EVENT_RENDERER(PLAYER_M_HOLDING_POKE_BALL,            &Unk_ov5_021FAFB0),
@@ -825,6 +828,9 @@ const ObjectEventGfxFileEntry gObjectEventGfxTexturesTable[] = {
     OBJ_EVENT_TEXTURE(UNUSED_BIG_MAN_4,                     unused_big_man_3_nsbtx),
     OBJ_EVENT_TEXTURE(UNUSED_BIG_MAN_5,                     unused_big_man_4_nsbtx),
     OBJ_EVENT_TEXTURE(STARLY,                               starly_nsbtx),
+    OBJ_EVENT_TEXTURE(BIDOOF,                               bidoof_nsbtx),
+    OBJ_EVENT_TEXTURE(SHINX,                                shinx_nsbtx),
+    OBJ_EVENT_TEXTURE(KRICKETOT,                            kricketot_nsbtx),
     OBJ_EVENT_TEXTURE(BRIEFCASE,                            briefcase_nsbtx),
     OBJ_EVENT_TEXTURE(MAID,                                 maid_nsbtx),
     OBJ_EVENT_TEXTURE(PLAYER_M_HOLDING_POKE_BALL,           player_m_holding_pokeball_nsbtx),
@@ -1147,6 +1153,9 @@ const ObjectEventGfxFileEntry gObjectEventGfxFrameSeqsTable[] = {
     BILLBOARD_FRAME_SEQ_FILE(SPRAY_DUCK,         spray_duck_bin),
     BILLBOARD_FRAME_SEQ_FILE(SURF,               surf_bin),
     BILLBOARD_FRAME_SEQ_FILE(STARLY,             starly_bin),
+    BILLBOARD_FRAME_SEQ_FILE(BIDOOF,             bidoof_bin),
+    BILLBOARD_FRAME_SEQ_FILE(SHINX,              shinx_bin),
+    BILLBOARD_FRAME_SEQ_FILE(KRICKETOT,          kricketot_bin),
     BILLBOARD_FRAME_SEQ_FILE(ALTERNATING_FRAMES, alternating_frames_bin),
     BILLBOARD_FRAME_SEQ_FILE(CONTEST,            contest_bin),
     BILLBOARD_FRAME_SEQ_FILE(FISHING,            fishing_bin),
@@ -1235,6 +1244,30 @@ static const BillboardAnim sBerryTreeBillboardAnims[] = {
 static const BillboardAnim sStarlyBillboardAnims[] = {
     BILLBOARD_ANIM_LOOP(0,  7),
     BILLBOARD_ANIM_LOOP(8, 16),
+    BILLBOARD_ANIMS_END
+};
+
+static const BillboardAnim sBidoofBillboardAnims[] = {
+    BILLBOARD_ANIM_LOOP(0,  7),
+    BILLBOARD_ANIM_LOOP(8, 15),
+    BILLBOARD_ANIM_LOOP(16, 23),
+    BILLBOARD_ANIM_LOOP(24, 31),
+    BILLBOARD_ANIMS_END
+};
+
+static const BillboardAnim sShinxBillboardAnims[] = {
+    BILLBOARD_ANIM_LOOP(0,  7),
+    BILLBOARD_ANIM_LOOP(8, 15),
+    BILLBOARD_ANIM_LOOP(16, 23),
+    BILLBOARD_ANIM_LOOP(24, 31),
+    BILLBOARD_ANIMS_END
+};
+
+static const BillboardAnim sKricketotBillboardAnims[] = {
+    BILLBOARD_ANIM_LOOP(0,  7),
+    BILLBOARD_ANIM_LOOP(8, 15),
+    BILLBOARD_ANIM_LOOP(16, 23),
+    BILLBOARD_ANIM_LOOP(24, 31),
     BILLBOARD_ANIMS_END
 };
 
@@ -1486,6 +1519,9 @@ const ObjectEventGfxModelAnimEntry gObjectEventGfxModelAnimsTable[] = {
     OBJ_EVENT_MODEL_ANIM(UNUSED_BIG_MAN_4,                     GENERIC_32x32,              GENERIC_WALK,       sWalkBillboardAnims),
     OBJ_EVENT_MODEL_ANIM(UNUSED_BIG_MAN_5,                     GENERIC_32x32,              GENERIC_WALK,       sWalkBillboardAnims),
     OBJ_EVENT_MODEL_ANIM(STARLY,                               GENERIC_32x32,              STARLY,             sStarlyBillboardAnims),
+    OBJ_EVENT_MODEL_ANIM(BIDOOF,                               GENERIC_32x32,              BIDOOF,             sBidoofBillboardAnims),
+    OBJ_EVENT_MODEL_ANIM(SHINX,                                GENERIC_32x32,              SHINX,              sShinxBillboardAnims),
+    OBJ_EVENT_MODEL_ANIM(KRICKETOT,                            GENERIC_32x32,              KRICKETOT,          sKricketotBillboardAnims),
     OBJ_EVENT_MODEL_ANIM(BRIEFCASE,                            GENERIC_32x32,              GENERIC_WALK,       sWalkBillboardAnims),
     OBJ_EVENT_MODEL_ANIM(MAID,                                 GENERIC_32x32,              GENERIC_WALK,       sWalkBillboardAnims),
     OBJ_EVENT_MODEL_ANIM(PLAYER_M_HOLDING_POKE_BALL,           GENERIC_32x32,              HOLDING_POKE_BALL,  sHoldingPokeballBillboardAnims),
@@ -1939,6 +1975,9 @@ const ObjectEventGfxRenderDetailsEntry gObjectEventGfxRenderDetailsTable[] = {
     OBJ_EVENT_DETAILS(UNUSED_BIG_MAN_4,                     BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
     OBJ_EVENT_DETAILS(UNUSED_BIG_MAN_5,                     BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
     OBJ_EVENT_DETAILS(STARLY,                               BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
+    OBJ_EVENT_DETAILS(BIDOOF,                               BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
+    OBJ_EVENT_DETAILS(SHINX,                                BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
+    OBJ_EVENT_DETAILS(KRICKETOT,                            BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
     OBJ_EVENT_DETAILS(BRIEFCASE,                            BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
     OBJ_EVENT_DETAILS(MAID,                                 BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),
     OBJ_EVENT_DETAILS(PLAYER_M_HOLDING_POKE_BALL,           BILLBOARD,  .hasShadow = TRUE,  .trackType = TRACK_TYPE_FOOTSTEPS, .hasReflection = TRUE  ),

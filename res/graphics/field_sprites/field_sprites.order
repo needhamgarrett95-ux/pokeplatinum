@@ -419,6 +419,9 @@ dp_player_m.nsbtx
 dp_player_f.nsbtx
 dp_player_m_contest.nsbtx
 dp_player_f_contest.nsbtx
+bidoof.nsbtx
+shinx.nsbtx
+kricketot.nsbtx
 generic_32x32.nsbmd
 generic_16x16.nsbmd
 rock_smash.nsbmd
@@ -468,3 +471,6 @@ giratina_origin.bin
 vs_seeker.bin
 unused_1.bin
 unused_2.bin
+bidoof.bin
+shinx.bin
+kricketot.bin
