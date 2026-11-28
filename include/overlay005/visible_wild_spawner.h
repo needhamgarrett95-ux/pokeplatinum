@@ -76,6 +76,8 @@ typedef struct VisibleWildIntro {
     OverworldAnimManager *exclaimAnim; // NULL until started
     int delayFrames; // beat counter
     BOOL leadStepStarted;
+    int leadStepDir; // side tile the lead steps to (DIR_*), DIR_NONE if no lead
+    int dirToWild; // direction from the player to the wild, DIR_NONE until set
 } VisibleWildIntro;
 
 BOOL FieldTask_VisibleWildIntro(FieldTask *task);
@@ -94,6 +96,7 @@ BOOL VisibleWildSpawner_IsActive(FieldSystem *fieldSystem);
 BOOL VisibleWildSpawner_CheckTrigger(VisibleWildSpawner *spawner);
 void VisibleWildSpawner_OnWildTriggered(VisibleWildSpawner *spawner, VisibleWild *wild);
 void VisibleWildSpawner_TriggerWildByMapObject(VisibleWildSpawner *spawner, const MapObject *mapObj);
+MapObject *VisibleWildSpawner_SpawnLead(VisibleWildSpawner *spawner, VisibleWild *wild, u16 leadSpecies, int *stepDirOut);
 void VisibleWildSpawner_OnBattleEnded(VisibleWildSpawner *spawner, int resultMask);
 
 #endif // POKEPLATINUM_VISIBLE_WILD_SPAWNER_H
