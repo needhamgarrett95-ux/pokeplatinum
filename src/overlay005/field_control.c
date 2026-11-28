@@ -19,6 +19,7 @@
 #include "overlay005/daycare.h"
 #include "overlay005/honey_tree.h"
 #include "overlay005/ov5_021DFB54.h"
+#include "overlay005/visible_wild_spawner.h"
 #include "overlay005/ov5_021E1154.h"
 #include "overlay005/ov5_021EA714.h"
 #include "overlay005/ov5_021EF4BC.h"
@@ -257,6 +258,24 @@ BOOL FieldInput_Process(const FieldInput *input, FieldSystem *fieldSystem)
     if (input->interact) {
         int validInteraction;
         MapObject *object;
+
+        // Phase A: pressing A while facing a live visible wild triggers the
+        // wild handoff instead of the generic object interaction. Wilds
+        // have no script, so the generic path would do nothing with the
+        // press, and it must never run a script on a wild object. This
+        // check runs first and consumes the press even if the wild was
+        // already triggered (the battle phase owns it from there).
+        if (VisibleWildSpawner_IsActive(fieldSystem)) {
+            VisibleWild *facingWild = VisibleWildSpawner_GetFacingWild(fieldSystem->visibleWildSpawner);
+
+            if (facingWild != NULL) {
+                if (!facingWild->triggered) {
+                    VisibleWildSpawner_OnWildTriggered(fieldSystem->visibleWildSpawner, facingWild);
+                }
+
+                return TRUE;
+            }
+        }
 
         if (PersistedMapFeatures_IsCurrentDynamicMap(fieldSystem, DYNAMIC_MAP_FEATURES_DISTORTION_WORLD) == TRUE) {
             validInteraction = Field_DistortionInteract(fieldSystem, &object);
@@ -555,6 +574,12 @@ static BOOL Field_CheckWildEncounter(FieldSystem *fieldSystem)
         } else {
             return FALSE;
         }
+    }
+
+    // Phase A: while the visible-wild spawner is active, visible wilds
+    // replace land random encounters, so the player is never double-rolled.
+    if (VisibleWildSpawner_IsActive(fieldSystem)) {
+        return FALSE;
     }
 
     return MapHeader_HasWildEncounters(fieldSystem->location->mapHeaderID) && WildEncounters_TryWildEncounter(fieldSystem) == TRUE;

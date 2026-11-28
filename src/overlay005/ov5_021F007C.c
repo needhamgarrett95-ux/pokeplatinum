@@ -480,7 +480,17 @@ BOOL ov5_021F0488(FieldTask *param0)
                     v3 = (u8)TerrainCollisionManager_GetTileBehavior(fieldSystem, v4, v5);
 
                     if (WildEncounters_TileHasEncounterRate(fieldSystem, v3)) {
-                        v1->unk_0C = 6;
+                        // Phase A: Sweet Scent is gated on Route 201, like
+                        // step-based random encounters, so it cannot conjure
+                        // a random wild while visible wilds are standing on
+                        // the map. The fizzle path (case 4) plays instead.
+                        // Do NOT gate inside TrySweetScentEncounter: its
+                        // caller asserts on a FALSE return.
+                        if (fieldSystem->location->mapHeaderID == MAP_HEADER_ROUTE_201) {
+                            v1->unk_0C = 4;
+                        } else {
+                            v1->unk_0C = 6;
+                        }
                     } else {
                         v1->unk_0C = 4;
                     }
