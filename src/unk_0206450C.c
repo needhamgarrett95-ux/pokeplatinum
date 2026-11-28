@@ -9,6 +9,8 @@
 
 #include "field/field_system.h"
 
+#include "overlay005/visible_wild_spawner.h"
+
 #include "map_object.h"
 #include "map_object_move.h"
 #include "map_tile_behavior.h"
@@ -433,6 +435,19 @@ void WildWander_Step(MapObject *mapObj)
             int destX = MapObject_GetX(mapObj) + MapObject_GetDxFromDir(v0);
             int destZ = MapObject_GetZ(mapObj) + MapObject_GetDzFromDir(v0);
             FieldSystem *fieldSystem = MapObject_FieldSystem(mapObj);
+
+            // A wild trying to step onto the player's tile triggers the
+            // battle handoff (Phase A stub in the spawner). The step itself
+            // is refused by collision either way.
+            if (fieldSystem->playerAvatar != NULL
+                && destX == PlayerAvatar_GetXPos(fieldSystem->playerAvatar)
+                && destZ == PlayerAvatar_GetZPos(fieldSystem->playerAvatar)
+                && fieldSystem->visibleWildSpawner != NULL) {
+                VisibleWildSpawner_TriggerWildByMapObject(fieldSystem->visibleWildSpawner, mapObj);
+                v1->unk_00 = 0;
+                break;
+            }
+
             u8 destBehavior = TerrainCollisionManager_GetTileBehavior(fieldSystem, destX, destZ);
 
             if (!TileBehavior_IsTallGrass(destBehavior) && !TileBehavior_IsVeryTallGrass(destBehavior)) {

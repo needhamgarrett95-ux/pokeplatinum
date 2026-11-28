@@ -26,6 +26,7 @@
 #include "math_util.h"
 #include "player_avatar.h"
 #include "sys_task.h"
+#include "system.h"
 #include "terrain_collision_manager.h"
 
 #define VISIBLE_WILD_SPAWN_TRIES 12
@@ -132,6 +133,8 @@ void VisibleWildSpawner_Task(SysTask *task, void *param)
         VisibleWildSpawner_TrySpawn(spawner);
         spawner->spawnCooldownFrames = VISIBLE_WILD_SPAWN_COOLDOWN_FRAMES;
     }
+
+    VisibleWildSpawner_CheckTrigger(spawner);
 }
 
 BOOL VisibleWildSpawner_TrySpawn(VisibleWildSpawner *spawner)
@@ -223,6 +226,7 @@ BOOL VisibleWildSpawner_TrySpawn(VisibleWildSpawner *spawner)
     VisibleWild *wild = &spawner->wilds[index];
 
     wild->active = TRUE;
+    wild->triggered = FALSE;
     wild->species = species;
     wild->level = level;
     wild->isShiny = isShiny;
@@ -293,9 +297,136 @@ VisibleWild *VisibleWildSpawner_GetWildAt(VisibleWildSpawner *spawner, int x, in
     return NULL;
 }
 
+VisibleWild *VisibleWildSpawner_GetWildByMapObject(VisibleWildSpawner *spawner, const MapObject *mapObj)
+{
+    if (spawner == NULL || mapObj == NULL) {
+        return NULL;
+    }
+
+    for (int i = 0; i < VISIBLE_WILD_MAX_COUNT; i++) {
+        VisibleWild *wild = &spawner->wilds[i];
+
+        if (wild->active && wild->mapObj == mapObj) {
+            return wild;
+        }
+    }
+
+    return NULL;
+}
+
+VisibleWild *VisibleWildSpawner_GetFacingWild(VisibleWildSpawner *spawner)
+{
+    if (spawner == NULL) {
+        return NULL;
+    }
+
+    FieldSystem *fieldSystem = spawner->fieldSystem;
+
+    if (fieldSystem == NULL || fieldSystem->playerAvatar == NULL) {
+        return NULL;
+    }
+
+    int playerX = PlayerAvatar_GetXPos(fieldSystem->playerAvatar);
+    int playerZ = PlayerAvatar_GetZPos(fieldSystem->playerAvatar);
+    int facingDir = PlayerAvatar_GetFacingDir(fieldSystem->playerAvatar);
+
+    return VisibleWildSpawner_GetWildAt(spawner, playerX + MapObject_GetDxFromDir(facingDir), playerZ + MapObject_GetDzFromDir(facingDir));
+}
+
 BOOL VisibleWildSpawner_IsActive(FieldSystem *fieldSystem)
 {
     return fieldSystem != NULL && fieldSystem->visibleWildSpawner != NULL;
+}
+
+// Walk-into trigger: the player is facing a live wild on the adjacent tile
+// and holding the D-pad toward it. The step is blocked because wilds are
+// solid objects, so holding the direction is the walk-into attempt. The
+// A-press trigger lives in FieldInput_Process, which calls
+// VisibleWildSpawner_GetFacingWild directly.
+BOOL VisibleWildSpawner_CheckTrigger(VisibleWildSpawner *spawner)
+{
+    VisibleWild *wild = VisibleWildSpawner_GetFacingWild(spawner);
+
+    if (wild == NULL || wild->triggered) {
+        return FALSE;
+    }
+
+    FieldSystem *fieldSystem = spawner->fieldSystem;
+    int facingDir = PlayerAvatar_GetFacingDir(fieldSystem->playerAvatar);
+
+    switch (facingDir) {
+    case DIR_NORTH:
+        if (!JOY_HELD(PAD_KEY_UP)) {
+            return FALSE;
+        }
+        break;
+    case DIR_SOUTH:
+        if (!JOY_HELD(PAD_KEY_DOWN)) {
+            return FALSE;
+        }
+        break;
+    case DIR_WEST:
+        if (!JOY_HELD(PAD_KEY_LEFT)) {
+            return FALSE;
+        }
+        break;
+    case DIR_EAST:
+        if (!JOY_HELD(PAD_KEY_RIGHT)) {
+            return FALSE;
+        }
+        break;
+    default:
+        return FALSE;
+    }
+
+    VisibleWildSpawner_OnWildTriggered(spawner, wild);
+    return TRUE;
+}
+
+// Phase A trigger handoff (stub). The wild turns to face the player and is
+// frozen in place; its species, level, and shiny personality stay in its
+// record for the on-map battle phase to read. The battle phase replaces
+// this stub body with the real handoff. No battle, HUD, or catch code here.
+void VisibleWildSpawner_OnWildTriggered(VisibleWildSpawner *spawner, VisibleWild *wild)
+{
+    if (spawner == NULL || spawner->fieldSystem == NULL || spawner->fieldSystem->playerAvatar == NULL) {
+        return;
+    }
+
+    if (wild == NULL || wild->triggered || wild->mapObj == NULL) {
+        return;
+    }
+
+    FieldSystem *fieldSystem = spawner->fieldSystem;
+    int playerX = PlayerAvatar_GetXPos(fieldSystem->playerAvatar);
+    int playerZ = PlayerAvatar_GetZPos(fieldSystem->playerAvatar);
+    int dir;
+
+    if (playerX > wild->x) {
+        dir = DIR_EAST;
+    } else if (playerX < wild->x) {
+        dir = DIR_WEST;
+    } else if (playerZ > wild->z) {
+        dir = DIR_SOUTH;
+    } else {
+        dir = DIR_NORTH;
+    }
+
+    MapObject_TryFaceAndTurn(wild->mapObj, dir);
+    MapObject_SetPauseMovementOn(wild->mapObj);
+    wild->triggered = TRUE;
+}
+
+// Called by the wild movement step when a wild tries to step onto the
+// player's tile. The step itself is refused by collision; this fires the
+// trigger handoff for that wild.
+void VisibleWildSpawner_TriggerWildByMapObject(VisibleWildSpawner *spawner, const MapObject *mapObj)
+{
+    VisibleWild *wild = VisibleWildSpawner_GetWildByMapObject(spawner, mapObj);
+
+    if (wild != NULL) {
+        VisibleWildSpawner_OnWildTriggered(spawner, wild);
+    }
 }
 
 static BOOL VisibleWildSpawner_IsTileValidForSpawn(VisibleWildSpawner *spawner, int x, int z)

@@ -35,6 +35,7 @@
 
 typedef struct VisibleWild {
     BOOL active;
+    BOOL triggered;
     u16 species;
     u8 level;
     BOOL isShiny;
@@ -62,6 +63,11 @@ void VisibleWildSpawner_Despawn(VisibleWildSpawner *spawner, int index);
 void VisibleWildSpawner_DespawnAll(VisibleWildSpawner *spawner);
 BOOL VisibleWildSpawner_RollWild(VisibleWildSpawner *spawner, u16 *species, u8 *level, BOOL *isShiny, u32 *personality);
 VisibleWild *VisibleWildSpawner_GetWildAt(VisibleWildSpawner *spawner, int x, int z);
+VisibleWild *VisibleWildSpawner_GetWildByMapObject(VisibleWildSpawner *spawner, const MapObject *mapObj);
+VisibleWild *VisibleWildSpawner_GetFacingWild(VisibleWildSpawner *spawner);
 BOOL VisibleWildSpawner_IsActive(FieldSystem *fieldSystem);
+BOOL VisibleWildSpawner_CheckTrigger(VisibleWildSpawner *spawner);
+void VisibleWildSpawner_OnWildTriggered(VisibleWildSpawner *spawner, VisibleWild *wild);
+void VisibleWildSpawner_TriggerWildByMapObject(VisibleWildSpawner *spawner, const MapObject *mapObj);
 
 #endif // POKEPLATINUM_VISIBLE_WILD_SPAWNER_H
