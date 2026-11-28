@@ -13,6 +13,7 @@
 #include "struct_decls/tv_broadcast.h"
 
 #include "field/field_system.h"
+#include "overlay005/visible_wild_spawner.h"
 #include "overlay006/roamer_after_battle.h"
 #include "overlay006/wild_encounters.h"
 #include "savedata/save_table.h"
@@ -420,6 +421,14 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
 
     case 4:
         RoamerAfterBattle_UpdateRoamers(fieldSystem, encounter->dto);
+
+        // Post-battle cleanup for a visible-wild fight (Phase B). No-op for
+        // every vanilla wild battle: battleActive is only set by the
+        // visible-wild trigger, and visibleWildSpawner is NULL off Route 201.
+        if (fieldSystem->visibleWildSpawner != NULL) {
+            VisibleWildSpawner_OnBattleEnded(fieldSystem->visibleWildSpawner, encounter->dto->resultMask);
+        }
+
         FieldTransition_FadeIn(task);
         encounter->state++;
         break;
