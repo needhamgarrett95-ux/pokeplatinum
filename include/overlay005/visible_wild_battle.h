@@ -72,4 +72,12 @@ void FieldTask_StartVisibleWildBattle(FieldTask *task, FieldSystem *fieldSystem,
 // teardown is complete; FALSE to keep running.
 BOOL FieldTask_VisibleWildBattle(FieldTask *task);
 
+// Replicate Battle_FindEvolvingPartyMember (battle overlay, unloaded by the
+// driver's Teardown). Consuming iterator over dto->leveledUpMonsMask: each
+// call clears the next set bit and returns the evolution target species for
+// that mon, or SPECIES_NONE when no more mons in the mask evolve. Only
+// level-up evolutions are checked (EVO_CLASS_BY_LEVEL). Called by the
+// post-battle evolution flow in encounter.c State 3.
+u16 VisibleWild_FindEvolvingPartyMember(FieldBattleDTO *dto, int *outPartySlot, int *outEvoType);
+
 #endif // POKEPLATINUM_VISIBLE_WILD_BATTLE_H

@@ -26,6 +26,7 @@
 #include "dexmode_checker.h"
 #include "enc_effects.h"
 #include "enums.h"
+#include "evolution.h"
 #include "field_battle_data_transfer.h"
 #include "field_comm_manager.h"
 #include "field_map_change.h"
@@ -71,6 +72,14 @@ typedef struct WildEncounter {
     int battleBGM;
     int *resultMaskPtr;
     FieldBattleDTO *dto;
+    // Phase C Step 6: post-battle evolution sub-state (visible-wild only).
+    // VISIBLE_WILD_EVO_INACTIVE (0) when no evolution is in progress.
+    int evoState;
+    int evoSlot; // party slot of the mon currently evolving
+    int evoType; // evolution method/type from FindEvolvingPartyMember
+    u16 evoTargetSpecies; // target species for the current evolution
+    EvolutionData *evoData; // EvolutionData* from Evolution_Begin (NULL outside WAIT)
+    BOOL evoMapStopped; // TRUE once FieldTransition_FinishMap has stopped the map
 } WildEncounter;
 
 static Encounter *NewEncounter(FieldBattleDTO *dto, int introEffectID, int battleBGM, int *resultMaskPtr);
@@ -337,6 +346,17 @@ static WildEncounter *NewWildEncounter(FieldBattleDTO *dto, int introEffectID, i
     encounter->dto = dto;
     encounter->state = 0;
 
+    // Phase C Step 6: NewWildEncounter does NOT zero the struct (it sets
+    // fields individually), so the evolution fields must be initialized
+    // explicitly, or evoState would hold heap garbage and the top-of-State-3
+    // dispatch would misbehave.
+    encounter->evoState = 0; // VISIBLE_WILD_EVO_INACTIVE
+    encounter->evoSlot = 0;
+    encounter->evoType = 0;
+    encounter->evoTargetSpecies = SPECIES_NONE;
+    encounter->evoData = NULL;
+    encounter->evoMapStopped = FALSE;
+
     return encounter;
 }
 
@@ -366,6 +386,111 @@ void Encounter_StartVsWild(FieldSystem *fieldSystem, FieldTask *task, FieldBattl
         WildEncounter *encounter = NewWildEncounter(dto, EncEffects_CutInEffect(dto), EncEffects_BGM(dto), NULL);
         FieldTask_InitJump(task, FieldTask_WildEncounter, encounter);
     }
+}
+
+// Phase C Step 6: post-battle evolution sub-states (visible-wild only).
+// Replicates the vanilla CHECK_EVOLUTION / WAIT_FOR_EVOLUTION loop
+// (battle_main.c:274-300), with the FinishMap / StartMap wrap that the
+// visible-wild path needs: Evolution_Begin clears the hardware BG palettes
+// and Evolution_Free does not restore them, and State 3 skips StartMap for
+// visible wilds (the map was never torn down), so without the wrap the
+// field's palettes would stay cleared after an evolution. The wrap is
+// vanilla-proven (capsule_menu, contest, egg_hatch use the same
+// FinishMap / app / StartMap pattern).
+//
+// FieldTransition_FinishMap / StartMap are ASYNC: they call
+// FieldTask_InitCall with a wait function, which suspends this task until
+// the map stops / starts. The sub-state is advanced BEFORE returning, so
+// when the task resumes (State 3 re-runs from the top), the top-of-State-3
+// dispatch sends it straight to the next sub-state instead of re-running
+// the one-time State 3 work. Evolution_Begin is never called in the same
+// frame as FinishMap.
+enum VisibleWildEvoState {
+    VISIBLE_WILD_EVO_INACTIVE = 0, // no evolution in progress
+    VISIBLE_WILD_EVO_CHECK, // find the next evolving mon
+    VISIBLE_WILD_EVO_FINISH_MAP, // FinishMap called; resume at BEGIN when the map stops
+    VISIBLE_WILD_EVO_BEGIN, // Heap_Create + Evolution_Begin
+    VISIBLE_WILD_EVO_WAIT, // poll Evolution_IsDone
+    VISIBLE_WILD_EVO_START_MAP, // StartMap called; resume at DONE when the map restarts
+    VISIBLE_WILD_EVO_DONE, // done; State 3 advances to State 4
+};
+
+// Phase C Step 6: run one step of the post-battle evolution flow. Returns
+// TRUE when the flow is complete (no evolution, or every evolution done and
+// the map restarted), FALSE while it is still active. Called from State 3:
+// once on first entry (after the win check and the DTO update), and on
+// every re-entry while evoState != INACTIVE (the top-of-State-3 dispatch).
+static BOOL VisibleWildEvo_Update(WildEncounter *encounter, FieldTask *task)
+{
+    FieldBattleDTO *dto = encounter->dto;
+
+    switch (encounter->evoState) {
+    case VISIBLE_WILD_EVO_CHECK: {
+        // Find the next evolving mon. The replication consumes
+        // dto->leveledUpMonsMask (each call clears the next set bit), so
+        // calling it again after an evolution continues from the next bit.
+        encounter->evoTargetSpecies = VisibleWild_FindEvolvingPartyMember(dto, &encounter->evoSlot, &encounter->evoType);
+
+        if (encounter->evoTargetSpecies == SPECIES_NONE) {
+            // No more evolving mons. If the map was stopped for an
+            // evolution, restart it; otherwise there is nothing to do.
+            if (encounter->evoMapStopped) {
+                encounter->evoState = VISIBLE_WILD_EVO_START_MAP;
+            } else {
+                encounter->evoState = VISIBLE_WILD_EVO_DONE;
+            }
+        } else if (encounter->evoMapStopped) {
+            // The map is already stopped (a previous evolution in this
+            // same battle); begin the next evolution directly.
+            encounter->evoState = VISIBLE_WILD_EVO_BEGIN;
+        } else {
+            encounter->evoState = VISIBLE_WILD_EVO_FINISH_MAP;
+        }
+        break;
+    }
+
+    case VISIBLE_WILD_EVO_FINISH_MAP:
+        FieldTransition_FinishMap(task);
+        encounter->evoMapStopped = TRUE;
+        encounter->evoState = VISIBLE_WILD_EVO_BEGIN;
+        break;
+
+    case VISIBLE_WILD_EVO_BEGIN: {
+        Pokemon *mon = Party_GetPokemonBySlotIndex(dto->parties[0], encounter->evoSlot);
+
+        Heap_Create(HEAP_ID_APPLICATION, HEAP_ID_EVOLUTION, HEAP_SIZE_EVOLUTION);
+        encounter->evoData = Evolution_Begin(dto->parties[0], mon, encounter->evoTargetSpecies, dto->options, dto->visitedContestHall, dto->pokedex, dto->bag, dto->records, dto->poketch, encounter->evoType, 0x1 | 0x2, HEAP_ID_EVOLUTION);
+        encounter->evoState = VISIBLE_WILD_EVO_WAIT;
+        break;
+    }
+
+    case VISIBLE_WILD_EVO_WAIT:
+        if (Evolution_IsDone(encounter->evoData) == TRUE) {
+            Evolution_Free(encounter->evoData);
+            encounter->evoData = NULL;
+            Heap_Destroy(HEAP_ID_EVOLUTION);
+            // Loop back to check the next bit in leveledUpMonsMask.
+            encounter->evoState = VISIBLE_WILD_EVO_CHECK;
+        }
+        break;
+
+    case VISIBLE_WILD_EVO_START_MAP:
+        FieldTransition_StartMap(task);
+        encounter->evoMapStopped = FALSE;
+        encounter->evoState = VISIBLE_WILD_EVO_DONE;
+        break;
+
+    case VISIBLE_WILD_EVO_DONE:
+        encounter->evoState = VISIBLE_WILD_EVO_INACTIVE;
+        return TRUE;
+
+    default:
+        // INACTIVE (or an impossible state): nothing to do.
+        encounter->evoState = VISIBLE_WILD_EVO_INACTIVE;
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
 static BOOL FieldTask_WildEncounter(FieldTask *task)
@@ -426,6 +551,21 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
         break;
 
     case 3:
+        // Phase C Step 6: if a post-battle evolution flow is in progress,
+        // run ONLY the evolution sub-state machine. State 3 re-runs from
+        // the top whenever the task resumes after a FieldTransition wait
+        // (FinishMap / StartMap suspend via FieldTask_InitCall), so the
+        // one-time work below (overlay7 reload, DTO update, win check,
+        // records, journal) must NOT re-run. When the flow returns TRUE,
+        // advance to State 4 (the map was already restarted by the flow,
+        // so the StartMap/skip below is bypassed).
+        if (encounter->evoState != VISIBLE_WILD_EVO_INACTIVE) {
+            if (VisibleWildEvo_Update(encounter, task)) {
+                encounter->state++;
+            }
+            break;
+        }
+
         // Visible-wild fight (Phase C Step 2): the headless driver has
         // already torn down the battle by now (it unloads the battle overlay
         // and destroys HEAP_ID_BATTLE in its own teardown before returning
@@ -464,6 +604,23 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
                 }
             } else {
                 RadarChain_Clear(fieldSystem->chain);
+            }
+        }
+
+        // Phase C Step 6: on a visible-wild win with leveled-up mons, run
+        // the post-battle evolution flow. This runs after the win check
+        // above (evolution only on a win) and after the DTO update, so
+        // dto->leveledUpMonsMask (set by the driver's Teardown) is
+        // populated. If the flow is still active (waiting on FinishMap,
+        // the evolution app, or StartMap), stay in State 3; the
+        // top-of-State-3 dispatch above resumes it. If it completes
+        // immediately (no evolving mon), fall through to the normal
+        // State 3 end below.
+        if (fieldSystem->visibleWildSpawner != NULL && fieldSystem->visibleWildSpawner->battleActive
+            && encounter->dto->leveledUpMonsMask != 0) {
+            encounter->evoState = VISIBLE_WILD_EVO_CHECK;
+            if (!VisibleWildEvo_Update(encounter, task)) {
+                break;
             }
         }
 

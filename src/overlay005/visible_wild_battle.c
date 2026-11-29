@@ -7,6 +7,7 @@
 
 #include "constants/battle.h"
 #include "constants/battle/battle_controller.h"
+#include "constants/charcode.h"
 #include "constants/heap.h"
 #include "constants/items.h"
 #include "constants/moves.h"
@@ -30,9 +31,11 @@
 #include "battle/message_defs.h"
 
 #include "bag.h"
+#include "bg_window.h"
 #include "charcode_util.h"
 #include "field/field_system.h"
 #include "field_battle_data_transfer.h"
+#include "field_message.h"
 #include "field_task.h"
 #include "flags.h"
 #include "game_overlay.h"
@@ -41,12 +44,52 @@
 #include "heap.h"
 #include "item.h"
 #include "math_util.h"
+#include "message_util.h"
+#include "overlay005/encounter_effect.h"
 #include "party.h"
 #include "pokedex.h"
 #include "pokemon.h"
+#include "string_gf.h"
 #include "trainer_info.h"
 
 FS_EXTERN_OVERLAY(battle);
+
+// Phase C Step 6: frames to hold a feedback message on screen after it
+// finishes printing, before advancing to the next message. 50 frames is
+// ~0.83 seconds at 60 frames per second (timer-based auto-advance; holding
+// A/B still speeds up the text printing itself via canSkipDelay = TRUE).
+#define VISIBLE_WILD_FEEDBACK_BEAT_FRAMES 50
+
+// Phase C Step 6: message text fragments for the win feedback, written as
+// charcode_t arrays (CHAR_* constants) so they can be copied/appended with
+// String_CopyChars / String_AppendChar without any tag-byte encoding.
+// "Wild " + species + " fainted!" and species + " grew to Lv. " + level + "!".
+static const charcode_t sVisibleWildFaintPrefix[] = {
+    CHAR_W, CHAR_I, CHAR_L, CHAR_D, CHAR_SPACE, CHAR_EOS
+};
+static const charcode_t sVisibleWildFaintSuffix[] = {
+    CHAR_SPACE, CHAR_F, CHAR_A, CHAR_I, CHAR_N, CHAR_T, CHAR_E, CHAR_D, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildGrewToLv[] = {
+    CHAR_SPACE, CHAR_G, CHAR_R, CHAR_E, CHAR_W, CHAR_SPACE, CHAR_T, CHAR_O, CHAR_SPACE, CHAR_L, CHAR_v, CHAR_PERIOD, CHAR_SPACE, CHAR_EOS
+};
+static const charcode_t sVisibleWildExclamation[] = {
+    CHAR_EXCLAMATION, CHAR_EOS
+};
+
+// Phase C Step 6 feedback sub-states. The feedback runs after the battle
+// ends (BattleContext_Main returned TRUE) and AwardExpAndEVs has run, and
+// before Teardown. The flash runs first (it would wash out the message
+// text if they overlapped), then the faint message, then one level-up
+// message per leveled-up party mon, each held for a 50-frame beat.
+enum VisibleWildFeedbackState {
+    VISIBLE_WILD_FEEDBACK_FLASH,
+    VISIBLE_WILD_FEEDBACK_FAINT_PRINT,
+    VISIBLE_WILD_FEEDBACK_FAINT_BEAT,
+    VISIBLE_WILD_FEEDBACK_LEVELUP_PRINT,
+    VISIBLE_WILD_FEEDBACK_LEVELUP_BEAT,
+    VISIBLE_WILD_FEEDBACK_DONE,
+};
 
 // Per-battle working state. Allocated on HEAP_ID_FIELD2 by
 // FieldTask_StartVisibleWildBattle and freed when the pump task returns
@@ -58,6 +101,7 @@ typedef struct VisibleWildBattle {
     BattleContext *battleCtx;
     VisibleWildHud *hud; // on-map HP bar HUD (Phase C Step 3); NULL until setup creates it
     VisibleWildMenu *menu; // on-map fight menu (Phase C Step 4); NULL until setup creates it
+    BgConfig *bgConfig; // field's BgConfig (Phase C Step 6: FieldMessage window)
     int frames;
     int lastProgressFrame; // last frame the VM made any progress
     int prevCommand; // battleCtx->command on the last progress frame
@@ -65,6 +109,15 @@ typedef struct VisibleWildBattle {
     s32 prevWildHP; // battleMons[ENEMY_1].curHP on the last progress frame
     int commandSelectionsSeen; // times COMMAND_SELECTION_INPUT was reached
     s32 wildStartHP; // wild curHP when the turn was injected
+    BOOL battleEnded; // Phase C Step 6: BattleContext_Main returned TRUE; the VM pump stops
+    BOOL feedbackDone; // Phase C Step 6: feedback sequence complete; teardown can run
+    int feedbackState; // Phase C Step 6: VISIBLE_WILD_FEEDBACK_* sub-state
+    BOOL flashDone; // Phase C Step 6: EncounterEffect_Flash done flag
+    Window feedbackWindow; // Phase C Step 6: FieldMessage window on BG_LAYER_MAIN_3
+    u8 feedbackPrinter; // Phase C Step 6: printer ID from FieldMessage_Print
+    int feedbackTimer; // Phase C Step 6: frames remaining in the 50-frame beat
+    int feedbackLevelUpSlot; // Phase C Step 6: next party slot to check for a level-up message
+    String *feedbackStr; // Phase C Step 6: current message string (freed after its beat)
 } VisibleWildBattle;
 
 // Battler types for a wild single. Mirrors sSingleBattleBattlerTypes
@@ -103,6 +156,217 @@ static void VisibleWildBattle_LogOpcode(u8 opcode)
     if (sVisibleWildBattleLog.opcodeCount < VISIBLE_WILD_BATTLE_OPCODE_LOG_MAX) {
         sVisibleWildBattleLog.opcodes[sVisibleWildBattleLog.opcodeCount++] = opcode;
     }
+}
+
+// Phase C Step 6: append a NUL-terminated (CHAR_EOS) charcode_t array onto
+// a String. There is no String_Append for a charcode_t array (String_Concat
+// only takes a String *), so this loops over String_AppendChar.
+static void VisibleWildBattle_AppendChars(String *dst, const charcode_t *chars)
+{
+    while (*chars != CHAR_EOS) {
+        String_AppendChar(dst, *chars);
+        chars++;
+    }
+}
+
+// Phase C Step 6: build "Wild {species} fainted!" on HEAP_ID_FIELD1. The
+// caller owns the returned String and must free it. The enemy is the wild
+// single's lead (slot 0 of the enemy party, BATTLER_ENEMY_1).
+static String *VisibleWildBattle_BuildFaintMessage(BattleSystem *battleSys)
+{
+    Pokemon *enemyMon = Party_GetPokemonBySlotIndex(BattleSystem_GetParty(battleSys, BATTLER_ENEMY_1), 0);
+    u16 enemySpecies = Pokemon_GetValue(enemyMon, MON_DATA_SPECIES, NULL);
+    String *speciesStr = MessageUtil_SpeciesName(enemySpecies, HEAP_ID_FIELD1);
+    String *dst = String_Init(64, HEAP_ID_FIELD1);
+
+    String_CopyChars(dst, sVisibleWildFaintPrefix);
+    String_Concat(dst, speciesStr);
+    VisibleWildBattle_AppendChars(dst, sVisibleWildFaintSuffix);
+    String_Free(speciesStr);
+
+    return dst;
+}
+
+// Phase C Step 6: build "{species} grew to Lv. {level}!" on HEAP_ID_FIELD1.
+// The caller owns the returned String and must free it. The level is the
+// mon's MON_DATA_LEVEL after AwardExpAndEVs (Step 5) bumped it.
+static String *VisibleWildBattle_BuildLevelUpMessage(BattleSystem *battleSys, int slot)
+{
+    Pokemon *mon = Party_GetPokemonBySlotIndex(BattleSystem_GetParty(battleSys, BATTLER_US), slot);
+    u16 species = Pokemon_GetValue(mon, MON_DATA_SPECIES, NULL);
+    u32 newLevel = Pokemon_GetValue(mon, MON_DATA_LEVEL, NULL);
+    String *speciesStr = MessageUtil_SpeciesName(species, HEAP_ID_FIELD1);
+    String *lvlStr = String_Init(8, HEAP_ID_FIELD1);
+    String *dst = String_Init(64, HEAP_ID_FIELD1);
+
+    String_FormatInt(lvlStr, (int)newLevel, 3, PADDING_MODE_NONE, CHARSET_MODE_EN);
+    String_Copy(dst, speciesStr);
+    VisibleWildBattle_AppendChars(dst, sVisibleWildGrewToLv);
+    String_Concat(dst, lvlStr);
+    VisibleWildBattle_AppendChars(dst, sVisibleWildExclamation);
+    String_Free(speciesStr);
+    String_Free(lvlStr);
+
+    return dst;
+}
+
+// Phase C Step 6: find the next party slot at or after `fromSlot` whose
+// levelUpMons bit is set, or -1 if none. levelUpMons is the bitmask
+// AwardExpAndEVs built in Finish (Step 5).
+static int VisibleWildBattle_NextLevelUpSlot(BattleContext *battleCtx, int fromSlot)
+{
+    int slot;
+
+    for (slot = fromSlot; slot < MAX_PARTY_SIZE; slot++) {
+        if (battleCtx->levelUpMons & FlagIndex(slot)) {
+            return slot;
+        }
+    }
+
+    return -1;
+}
+
+// Phase C Step 6: start the win feedback (called once, when the battle ends
+// on a WIN, after Finish has awarded Exp). Starts the white top-screen
+// flash; the messages follow once the flash completes.
+static void VisibleWildBattle_FeedbackStart(VisibleWildBattle *battle)
+{
+    battle->feedbackState = VISIBLE_WILD_FEEDBACK_FLASH;
+    battle->flashDone = FALSE;
+    battle->feedbackTimer = 0;
+    battle->feedbackLevelUpSlot = 0;
+    battle->feedbackStr = NULL;
+    battle->feedbackDone = FALSE;
+
+    // White flash on the top screen only (other screen unfaded). 16 is the
+    // max white master-brightness level (Correction 1: NOT 0x1F, which is
+    // out of the 0-16 brightness range; all vanilla callers use 16/-16).
+    EncounterEffect_Flash(SCREEN_TOP, 16, 0, &battle->flashDone, 1);
+}
+
+// Phase C Step 6: pump the win feedback one frame. Returns TRUE when the
+// feedback is complete (window cleared, teardown can run). The caller feeds
+// the stall detector (lastProgressFrame = frames) every feedback frame.
+static BOOL VisibleWildBattle_FeedbackUpdate(VisibleWildBattle *battle)
+{
+    BattleSystem *battleSys = battle->battleSys;
+    BattleContext *battleCtx = battle->battleCtx;
+
+    switch (battle->feedbackState) {
+    case VISIBLE_WILD_FEEDBACK_FLASH:
+        if (battle->flashDone) {
+            // Flash done. Set up the message window on BG_LAYER_MAIN_3
+            // (tile 2,19, 27x4, y=152..184, below the player HP bar) and
+            // print the faint message. Do NOT call
+            // FieldMessage_LoadTextPalettes: the field map already loaded
+            // the text palette on MAIN_BG (fieldmap.c:205), and the HUD /
+            // menu do not overwrite palette slot 13.
+            FieldMessage_AddWindow(battle->bgConfig, &battle->feedbackWindow, BG_LAYER_MAIN_3);
+            FieldMessage_DrawWindow(&battle->feedbackWindow, battleSys->options);
+            battle->feedbackStr = VisibleWildBattle_BuildFaintMessage(battleSys);
+            battle->feedbackPrinter = FieldMessage_Print(&battle->feedbackWindow, battle->feedbackStr, battleSys->options, TRUE);
+            battle->feedbackState = VISIBLE_WILD_FEEDBACK_FAINT_PRINT;
+        }
+        break;
+
+    case VISIBLE_WILD_FEEDBACK_FAINT_PRINT:
+        if (FieldMessage_FinishedPrinting(battle->feedbackPrinter)) {
+            battle->feedbackTimer = VISIBLE_WILD_FEEDBACK_BEAT_FRAMES;
+            battle->feedbackState = VISIBLE_WILD_FEEDBACK_FAINT_BEAT;
+        }
+        break;
+
+    case VISIBLE_WILD_FEEDBACK_FAINT_BEAT:
+        if (--battle->feedbackTimer <= 0) {
+            String_Free(battle->feedbackStr);
+            battle->feedbackStr = NULL;
+            battle->feedbackLevelUpSlot = VisibleWildBattle_NextLevelUpSlot(battleCtx, 0);
+
+            if (battle->feedbackLevelUpSlot < 0) {
+                battle->feedbackState = VISIBLE_WILD_FEEDBACK_DONE;
+            } else {
+                // Redraw the box (clears the faint text) and print the
+                // first level-up message.
+                FieldMessage_DrawWindow(&battle->feedbackWindow, battleSys->options);
+                battle->feedbackStr = VisibleWildBattle_BuildLevelUpMessage(battleSys, battle->feedbackLevelUpSlot);
+                battle->feedbackPrinter = FieldMessage_Print(&battle->feedbackWindow, battle->feedbackStr, battleSys->options, TRUE);
+                battle->feedbackState = VISIBLE_WILD_FEEDBACK_LEVELUP_PRINT;
+            }
+        }
+        break;
+
+    case VISIBLE_WILD_FEEDBACK_LEVELUP_PRINT:
+        if (FieldMessage_FinishedPrinting(battle->feedbackPrinter)) {
+            battle->feedbackTimer = VISIBLE_WILD_FEEDBACK_BEAT_FRAMES;
+            battle->feedbackState = VISIBLE_WILD_FEEDBACK_LEVELUP_BEAT;
+        }
+        break;
+
+    case VISIBLE_WILD_FEEDBACK_LEVELUP_BEAT:
+        if (--battle->feedbackTimer <= 0) {
+            String_Free(battle->feedbackStr);
+            battle->feedbackStr = NULL;
+            battle->feedbackLevelUpSlot = VisibleWildBattle_NextLevelUpSlot(battleCtx, battle->feedbackLevelUpSlot + 1);
+
+            if (battle->feedbackLevelUpSlot < 0) {
+                battle->feedbackState = VISIBLE_WILD_FEEDBACK_DONE;
+            } else {
+                FieldMessage_DrawWindow(&battle->feedbackWindow, battleSys->options);
+                battle->feedbackStr = VisibleWildBattle_BuildLevelUpMessage(battleSys, battle->feedbackLevelUpSlot);
+                battle->feedbackPrinter = FieldMessage_Print(&battle->feedbackWindow, battle->feedbackStr, battleSys->options, TRUE);
+                battle->feedbackState = VISIBLE_WILD_FEEDBACK_LEVELUP_PRINT;
+            }
+        }
+        break;
+
+    case VISIBLE_WILD_FEEDBACK_DONE:
+        FieldMessage_ClearWindow(&battle->feedbackWindow);
+        Window_Remove(&battle->feedbackWindow);
+        battle->feedbackDone = TRUE;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+// Replicate Battle_FindEvolvingPartyMember (src/battle/battle_system.c:824-855).
+// It is in the battle overlay, which the driver's Teardown unloads, so the
+// logic is copied here verbatim. It is a consuming iterator over
+// dto->leveledUpMonsMask: each call clears the next set bit and returns the
+// evolution target species for that mon, or SPECIES_NONE when no more mons
+// in the mask evolve. Only level-up evolutions are checked
+// (EVO_CLASS_BY_LEVEL). The resultMask gate (WIN, CAPTURED_MON, or
+// PLAYER_FLED) matches vanilla. Non-static so the post-battle evolution
+// flow in encounter.c State 3 can call it after the battle overlay is gone.
+u16 VisibleWild_FindEvolvingPartyMember(FieldBattleDTO *dto, int *outPartySlot, int *outEvoType)
+{
+    Pokemon *mon;
+    u16 species = SPECIES_NONE;
+
+    if (dto->resultMask != BATTLE_RESULT_WIN
+        && dto->resultMask != BATTLE_RESULT_CAPTURED_MON
+        && dto->resultMask != BATTLE_RESULT_PLAYER_FLED) {
+        return SPECIES_NONE;
+    }
+
+    while (dto->leveledUpMonsMask) {
+        for (*outPartySlot = 0; *outPartySlot < MAX_PARTY_SIZE; (*outPartySlot)++) {
+            if (dto->leveledUpMonsMask & FlagIndex(*outPartySlot)) {
+                dto->leveledUpMonsMask &= (FlagIndex(*outPartySlot) ^ 0xFFFFFFFF);
+                break;
+            }
+        }
+
+        if (*outPartySlot < MAX_PARTY_SIZE) {
+            mon = Party_GetPokemonBySlotIndex(dto->parties[BATTLE_SIDE_PLAYER], *outPartySlot);
+            species = Pokemon_GetEvolutionTargetSpecies(dto->parties[BATTLE_SIDE_PLAYER], mon, EVO_CLASS_BY_LEVEL, dto->mapEvolutionMethod, outEvoType);
+            if (species) {
+                return species;
+            }
+        }
+    }
+
+    return species;
 }
 
 // Replicate BattleSystem_RandNext (src/battle/battle_system.c:1308-1312).
@@ -526,6 +790,10 @@ static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *d
     Pokemon *mon;
     BattleSystem *battleSys;
 
+    // Phase C Step 6: keep the field's BgConfig for the FieldMessage window
+    // (the feedback runs on BG_LAYER_MAIN_3 of the field's BgConfig).
+    battle->bgConfig = bgConfig;
+
     Overlay_LoadByID(FS_OVERLAY_ID(battle), OVERLAY_LOAD_NORMAL);
     Heap_Create(HEAP_ID_APPLICATION, HEAP_ID_BATTLE, 0xB0000);
 
@@ -776,6 +1044,28 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
 
     battle->frames++;
 
+    // Phase C Step 6: while the battle has ended and the win feedback is
+    // running, skip the VM pump (sections 1-5 below) and run only the
+    // feedback. BattleContext_Main already returned TRUE and must not be
+    // called again. The HUD stays up (the message window sits below it)
+    // and the stall detector is fed every feedback frame, so the 600-frame
+    // stall never fires while the flash / messages are showing.
+    if (battle->battleEnded) {
+        if (!battle->feedbackDone) {
+            battle->feedbackDone = VisibleWildBattle_FeedbackUpdate(battle);
+            battle->lastProgressFrame = battle->frames;
+            VisibleWildHud_Update(battle->hud);
+        }
+
+        if (battle->feedbackDone) {
+            VisibleWildBattle_Teardown(battle);
+            Heap_Free(battle);
+            return TRUE;
+        }
+
+        return FALSE;
+    }
+
     // 1. INIT_COMMAND_SELECTION intercept (Phase C Step 4, CRITICAL).
     // Replicate BattleControllerPlayer_InitCommandSelection
     // (battle_controller_player.c:269-283) data-only, and SKIP
@@ -959,11 +1249,22 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
     }
 
     // 6. Battle ended (BattleContext_Main returned TRUE at END_WAIT).
+    // Phase C Step 6: record the proof outcome and award Exp (Finish),
+    // then run the win feedback (flash + messages) before Teardown. The
+    // feedback runs over the following frames (the top-of-function block
+    // above pumps it); this frame just starts it. Non-win results skip
+    // the feedback and tear down on the next frame via the same block.
     if (finished) {
+        battle->battleEnded = TRUE;
         VisibleWildBattle_Finish(battle, battle->commandSelectionsSeen >= 1, TRUE);
-        VisibleWildBattle_Teardown(battle);
-        Heap_Free(battle);
-        return TRUE;
+
+        if ((battleSys->resultMask & ~0xC0) == BATTLE_RESULT_WIN) {
+            VisibleWildBattle_FeedbackStart(battle);
+        } else {
+            battle->feedbackDone = TRUE;
+        }
+
+        return FALSE;
     }
 
     // 7. Stall: no progress for VISIBLE_WILD_BATTLE_STALL_FRAMES. Record
