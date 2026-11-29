@@ -13,6 +13,7 @@
 #include "struct_decls/tv_broadcast.h"
 
 #include "field/field_system.h"
+#include "overlay005/ov5_021D5BC0.h"
 #include "overlay005/visible_wild_spawner.h"
 #include "overlay006/roamer_after_battle.h"
 #include "overlay006/wild_encounters.h"
@@ -30,6 +31,7 @@
 #include "field_overworld_state.h"
 #include "field_task.h"
 #include "field_transition.h"
+#include "game_overlay.h"
 #include "game_records.h"
 #include "heap.h"
 #include "item_use_pokemon.h"
@@ -51,6 +53,8 @@
 #include "unk_0203D1B8.h"
 #include "unk_020528D0.h"
 #include "vars_flags.h"
+
+FS_EXTERN_OVERLAY(overlay7);
 
 typedef struct Encounter {
     int *resultMaskPtr;
@@ -373,10 +377,35 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
         MapObjectMan_PauseAllMovement(fieldSystem->mapObjMan);
         GameRecords_IncrementRecordValue(SaveData_GetGameRecords(fieldSystem->saveData), RECORD_WILD_BATTLES_FOUGHT);
         FieldTransition_StartEncounterEffect(task, encounter->introEffectID, encounter->battleBGM);
+
+        // Visible-wild fight (Phase C Step 0): the map stays up, so the
+        // battle overlay must be loaded into a clear range. Unload overlay7
+        // and start the bottom-screen shutdown exactly once, here on the
+        // transition into State 1. State 1 polls for the shutdown to finish
+        // before the battle overlay is loaded. Keyed on the spawner so every
+        // vanilla battle is unaffected.
+        if (fieldSystem->visibleWildSpawner != NULL && fieldSystem->visibleWildSpawner->battleActive) {
+            Overlay_UnloadByID(FS_OVERLAY_ID(overlay7));
+            FieldSystem_EndBottomScreen(fieldSystem);
+        }
+
         encounter->state++;
         break;
 
     case 1:
+        // Visible-wild fight (Phase C Step 0): the map stays up, so there is
+        // no FinishMap here. Wait in this state until the bottom screen is
+        // fully shut down; by then overlay7, the Poketch slot, and any
+        // active Poketch app are all unloaded, so [0x0224AAE0, 0x02280560)
+        // is clear for the battle overlay. Only then advance to State 2.
+        if (fieldSystem->visibleWildSpawner != NULL && fieldSystem->visibleWildSpawner->battleActive) {
+            if (FieldSystem_IsBottomScreenDone(fieldSystem)) {
+                encounter->state++;
+            }
+
+            break;
+        }
+
         FieldTransition_FinishMap(task);
         encounter->state++;
         break;
@@ -387,6 +416,18 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
         break;
 
     case 3:
+        // Visible-wild fight (Phase C Step 0): the battle application has
+        // already exited by now (its overlay is unloaded by the application
+        // manager and its heap destroyed by Battle_Main), so reload overlay7
+        // and restore the bottom screen. This runs first in State 3 so it
+        // happens on every exit: win, flee, catch, and the lose-to-blackout
+        // jump below. Never FieldSystem_EnablePoketch here: that is the
+        // one-time obtain flow, not the reload.
+        if (fieldSystem->visibleWildSpawner != NULL && fieldSystem->visibleWildSpawner->battleActive) {
+            Overlay_LoadByID(FS_OVERLAY_ID(overlay7), OVERLAY_LOAD_ASYNC);
+            FieldSystem_InitBottomScreen(fieldSystem);
+        }
+
         UpdateFieldSystemFromDTO(encounter->dto, fieldSystem);
         TVSegment_Save_CatchThatPokemonShow(fieldSystem, encounter->dto->captureAttempt, encounter->dto->resultMask);
 
@@ -415,7 +456,14 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
             }
         }
 
-        FieldTransition_StartMap(task);
+        // Visible-wild fight: the map was never torn down (no FinishMap ran
+        // in State 1), so StartMap would assert (it requires no parent
+        // process). The overlay7 + bottom-screen reload above is the whole
+        // restart; skip StartMap.
+        if (fieldSystem->visibleWildSpawner == NULL || !fieldSystem->visibleWildSpawner->battleActive) {
+            FieldTransition_StartMap(task);
+        }
+
         encounter->state++;
         break;
 

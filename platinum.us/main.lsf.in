@@ -682,7 +682,7 @@ Overlay dummy5
 
 Overlay battle
 {
-	After battle_anim
+	After overlay6
 	Object src/battle/battle_main.c
 	Object src/battle/battle_system.c
 	Object src/battle/battle_script.c
