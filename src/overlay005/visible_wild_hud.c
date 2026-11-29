@@ -37,7 +37,18 @@
 #include "unk_0208C098.h"
 
 #include "res/graphics/battle/sprites.naix"
-#include "res/graphics/battle/healthbox/healthbox_parts.4bpp.h"
+
+// sHealthBoxPartsBitmap is the healthbox "parts" tile data (HP fill
+// patterns, level icons, status icons), generated from
+// res/graphics/battle/healthbox/healthbox_parts.png by nitrogfx -embed
+// into res/graphics/battle/healthbox/healthbox_parts.4bpp.h. That header
+// defines it as a non-static global, so it cannot be included in a second
+// overlay (the linker reports it multiply-defined). It is defined once, in
+// the battle overlay (src/battle/healthbox.c), and declared extern here.
+// It is only ever read while the battle overlay is loaded: the HUD is
+// created after Overlay_LoadByID(battle) and destroyed before
+// Overlay_UnloadByID(battle), so the address is valid for every access.
+extern const u8 sHealthBoxPartsBitmap[];
 
 // ---------------------------------------------------------------------------
 // NCER cell bounds (Phase C Step 3).
