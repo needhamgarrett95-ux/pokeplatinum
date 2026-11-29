@@ -59,6 +59,8 @@
 #include "constants/heap.h"
 #include "constants/moves.h"
 
+#include "struct_defs/battle_system.h"
+
 #include "battle/battle_context.h"
 #include "battle/battle_controller_player.h"
 #include "battle/battle_mon.h"
@@ -296,7 +298,7 @@ static charcode_t VisibleWildMenu_AsciiToCharcode(char c)
     }
 
     if (c == '-') {
-        return CHAR_HYPHEN;
+        return CHAR_MINUS;
     }
 
     if (c == '.') {
