@@ -141,6 +141,16 @@ struct BattleSystem {
     u32 padding_2474_1 : 31;
     SysTask *playbackStopButton;
     u8 recordedChatter[MAX_BATTLERS];
+    // Headless on-map battle flag (Phase C Step 2). Set ONLY by the headless
+    // driver (overlay5) in its setup; never set by vanilla BattleSys_New.
+    // Vanilla Battle_Main zeroes the whole struct with MI_CpuClearFast
+    // before calling BattleSys_New (battle_main.c:1950), so this is FALSE
+    // (0) in every vanilla battle and the guard below changes nothing there.
+    // When TRUE, BtlCmd_StartGetExpTask skips spawning BattleScript_GetExpTask,
+    // which would dereference the NULL msgLoader and NULL healthbox (both
+    // display fields, left NULL in the headless setup). The data-only Exp
+    // award is Phase C Step 5; Step 2's win awards no Exp.
+    u8 headless;
 };
 
 #endif // POKEPLATINUM_STRUCT_BATTLE_SYSTEM_H

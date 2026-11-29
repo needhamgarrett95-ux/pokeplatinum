@@ -426,13 +426,14 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
         break;
 
     case 3:
-        // Visible-wild fight (Phase C Step 0): the battle application has
-        // already exited by now (its overlay is unloaded by the application
-        // manager and its heap destroyed by Battle_Main), so reload overlay7
-        // and restore the bottom screen. This runs first in State 3 so it
-        // happens on every exit: win, flee, catch, and the lose-to-blackout
-        // jump below. Never FieldSystem_EnablePoketch here: that is the
-        // one-time obtain flow, not the reload.
+        // Visible-wild fight (Phase C Step 2): the headless driver has
+        // already torn down the battle by now (it unloads the battle overlay
+        // and destroys HEAP_ID_BATTLE in its own teardown before returning
+        // TRUE to State 3), so reload overlay7 and restore the bottom
+        // screen. This runs first in State 3 so it happens on every exit:
+        // win, flee, catch, and the lose-to-blackout jump below. Never
+        // FieldSystem_EnablePoketch here: that is the one-time obtain flow,
+        // not the reload.
         if (fieldSystem->visibleWildSpawner != NULL && fieldSystem->visibleWildSpawner->battleActive) {
             Overlay_LoadByID(FS_OVERLAY_ID(overlay7), OVERLAY_LOAD_ASYNC);
             FieldSystem_InitBottomScreen(fieldSystem);

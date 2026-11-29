@@ -2316,6 +2316,20 @@ static BOOL BtlCmd_StartGetExpTask(BattleSystem *battleSys, BattleContext *battl
 {
     BattleScript_Iter(battleCtx, 1);
 
+    // Headless on-map battle (Phase C Step 2, option a): never spawn the Exp
+    // SysTask. BattleScript_GetExpTask dereferences the NULL msgLoader and
+    // NULL healthbox (both display fields, left NULL in the headless setup),
+    // so it would crash on the next frame. Skipping the spawn leaves
+    // battleCtx->taskData NULL, and BtlCmd_WaitGetExpTask already handles
+    // that (it just iters and sets battleProgressFlag), so the script flows
+    // through subscript_grant_exp and the battle ends normally. The data-only
+    // Exp award is Phase C Step 5; Step 2's win awards no Exp. Vanilla
+    // battles never set battleSys->headless (it is zeroed by MI_CpuClearFast
+    // in Battle_Main before BattleSys_New), so this changes nothing there.
+    if (battleSys->headless) {
+        return FALSE;
+    }
+
     battleCtx->taskData = Heap_Alloc(HEAP_ID_BATTLE, sizeof(BattleScriptTaskData));
     battleCtx->taskData->battleSys = battleSys;
     battleCtx->taskData->battleCtx = battleCtx;

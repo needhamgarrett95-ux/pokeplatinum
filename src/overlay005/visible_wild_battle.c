@@ -17,6 +17,8 @@
 #include "battle/battle_display.h"
 #include "battle/battle_io_command.h"
 #include "battle/battle_lib.h"
+#include "battle/battle_system.h"
+#include "battle/message_defs.h"
 
 #include "bag.h"
 #include "field_battle_data_transfer.h"
@@ -115,6 +117,60 @@ static int VisibleWildBattle_FirstMoveSlot(BattleContext *battleCtx, int battler
     return 0;
 }
 
+// Replicate BtlIOCmd_SubmitResult (src/battle/battle_io_command.c:907-949).
+// It is static to the battle overlay and cannot be called from overlay5, so
+// the logic is copied here verbatim. It is data-only (no display calls): it
+// sums the party HP totals for each side and sets resultMask to WIN, LOSE,
+// or DRAW, so BattleContext_Main forces BATTLE_CONTROL_RESULT on the next
+// frame. The Frontier branch uses the resultMask carried in the message;
+// wild singles never have the FRONTIER type, so the HP-total path is the
+// one that runs, but the Frontier branch is replicated for exactness.
+// ZeroDataBuffer (battle_io_command.c:962) only clears data[0]; the driver
+// does the same at the end here.
+static void VisibleWildBattle_SubmitResult(BattleSystem *battleSys, BattlerData *battlerData)
+{
+    ResultSubmitMessage *message = (ResultSubmitMessage *)&battlerData->data[0];
+    Party *party;
+    Pokemon *mon;
+    int slot;
+    int battler;
+    int playerHP = 0;
+    int enemyHP = 0;
+
+    BattleSystem_ReceiveRecordedInputs(battleSys, message->recordedInputCount, message->recordedInputs);
+
+    if (BattleSystem_GetBattleType(battleSys) & BATTLE_TYPE_FRONTIER) {
+        BattleSystem_SetResultMask(battleSys, message->resultMask);
+    } else {
+        for (battler = 0; battler < BattleSystem_GetMaxBattlers(battleSys); battler++) {
+            party = BattleSystem_GetParty(battleSys, battler);
+
+            for (slot = 0; slot < Party_GetCurrentCount(party); slot++) {
+                mon = Party_GetPokemonBySlotIndex(party, slot);
+
+                if (Pokemon_GetValue(mon, MON_DATA_SPECIES, NULL) && Pokemon_GetValue(mon, MON_DATA_IS_EGG, NULL) == FALSE) {
+                    if (BattleSystem_GetBattlerSide(battleSys, battler)) {
+                        enemyHP += Pokemon_GetValue(mon, MON_DATA_HP, NULL);
+                    } else {
+                        playerHP += Pokemon_GetValue(mon, MON_DATA_HP, NULL);
+                    }
+                }
+            }
+        }
+
+        if (playerHP == 0 && enemyHP == 0) {
+            BattleSystem_SetResultMask(battleSys, BATTLE_RESULT_DRAW);
+        } else if (playerHP == 0) {
+            BattleSystem_SetResultMask(battleSys, BATTLE_RESULT_LOSE);
+        } else {
+            BattleSystem_SetResultMask(battleSys, BATTLE_RESULT_WIN);
+        }
+    }
+
+    BattleController_EmitClearCommand(battleSys, battlerData->battler, message->command);
+    battlerData->data[0] = BATTLE_COMMAND_NONE;
+}
+
 // Headless setup: load the battle overlay, create the battle heap, and
 // replicate BattleSys_New (src/battle/battle_main.c:1013-1085) plus the wild
 // singles branch (:1320-1360). BattleSys_New is static to the battle overlay
@@ -142,6 +198,15 @@ static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *d
     // the graphics frees. Vanilla uses renderMode 2 while the battle
     // screen is being torn down (CatchMonTask, battle_script.c).
     battleSys->renderMode = 2;
+
+    // Headless (Phase C Step 2): mark this BattleSystem as headless so
+    // BtlCmd_StartGetExpTask skips spawning BattleScript_GetExpTask, which
+    // would dereference the NULL msgLoader and NULL healthbox. Only the
+    // headless setup sets this; vanilla Battle_Main zeroes the struct with
+    // MI_CpuClearFast before BattleSys_New, so it is FALSE (0) in every
+    // vanilla battle. The data-only Exp award is Step 5; Step 2's win
+    // awards no Exp.
+    battleSys->headless = TRUE;
 
     // --- BattleSys_New: DTO copies (battle_main.c:1013-1085) ---
     battleSys->battleType = dto->battleType;
@@ -348,19 +413,15 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
     // would load battle_anim at 0x0221FEA0, inside resident overlay5, and
     // assert (the Step 0 LoadFightOverlay catch).
     if (battleCtx->command == BATTLE_CONTROL_COMMAND_SELECTION_INPUT) {
-        // Second time here means turn 1 resolved: the VM cycled back to
-        // command selection for turn 2. The proof is done.
-        if (battle->commandSelectionsSeen >= 1) {
-            VisibleWildBattle_Finish(battle, TRUE, FALSE);
-            VisibleWildBattle_Teardown(battle);
-            Heap_Free(battle);
-            return TRUE;
-        }
-
-        // First command selection: inject FIGHT + the first move with PP
-        // for both battlers, then jump straight to turn order. Injecting
-        // for the wild battler (i = 1) is a Step 1 proof shortcut; the real
-        // wild move selection from the AI is Phase C Step 5.
+        // Phase C Step 2: no early return. The Step 1 driver returned TRUE
+        // after one turn (commandSelectionsSeen >= 1); Step 2 keeps
+        // injecting moves and pumping BattleContext_Main across turns until
+        // the battle ends (finished == TRUE at END_WAIT). Only the finished
+        // path below tears down and returns TRUE.
+        // Inject FIGHT + the first move with PP for both battlers, then jump
+        // straight to turn order. Injecting for the wild battler (i = 1) is
+        // a Step 1 proof shortcut; the real wild move selection from the AI
+        // is Phase C Step 5.
         for (i = 0; i < battleSys->maxBattlers; i++) {
             int slot = VisibleWildBattle_FirstMoveSlot(battleCtx, i);
 
@@ -371,7 +432,13 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
             battleCtx->battlerActions[i][BATTLE_ACTION_CHOOSE_TARGET] = (i == 0) ? BATTLER_ENEMY_1 : BATTLER_PLAYER_1;
         }
 
-        battle->wildStartHP = battleCtx->battleMons[BATTLER_ENEMY_1].curHP;
+        // Record the wild's HP at the first injection only, so the log's
+        // wildHPDecreased compares the end HP against the battle-start HP
+        // instead of the HP at the last turn's injection.
+        if (battle->commandSelectionsSeen == 0) {
+            battle->wildStartHP = battleCtx->battleMons[BATTLER_ENEMY_1].curHP;
+        }
+
         battle->commandSelectionsSeen++;
         battleCtx->command = BATTLE_CONTROL_CALC_TURN_ORDER;
     }
@@ -401,7 +468,16 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
                 GF_ASSERT(FALSE);
             }
 
-            battleSys->battlers[i]->data[0] = BATTLE_COMMAND_NONE;
+            // BATTLE_COMMAND_SUBMIT_RESULT is the one opcode with a data
+            // side effect that matters headlessly: it sets resultMask from
+            // the party HP totals (WIN, LOSE, or DRAW). Run the replication
+            // instead of just clearing data[0]; every other opcode is
+            // display-only and is stubbed with log + clear.
+            if (opcode == BATTLE_COMMAND_SUBMIT_RESULT) {
+                VisibleWildBattle_SubmitResult(battleSys, battleSys->battlers[i]);
+            } else {
+                battleSys->battlers[i]->data[0] = BATTLE_COMMAND_NONE;
+            }
         }
     }
 
@@ -425,7 +501,7 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
 
     // 5. Battle ended (BattleContext_Main returned TRUE at END_WAIT).
     if (finished) {
-        VisibleWildBattle_Finish(battle, FALSE, TRUE);
+        VisibleWildBattle_Finish(battle, battle->commandSelectionsSeen >= 1, TRUE);
         VisibleWildBattle_Teardown(battle);
         Heap_Free(battle);
         return TRUE;
