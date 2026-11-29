@@ -934,7 +934,10 @@ void VisibleWildHud_SetBallPos(VisibleWildHud *hud, int x, int y)
         return;
     }
 
-    pos = VecFx32_FromXYZ(x * FX32_ONE, y * FX32_ONE, 0);
+    // The sprite position is a fixed-point VecFx32 (FX32_ONE = 1 pixel).
+    pos.x = x * FX32_ONE;
+    pos.y = y * FX32_ONE;
+    pos.z = 0;
     Sprite_SetPosition(hud->ballSprite->sprite, &pos);
 }
 
