@@ -57,6 +57,7 @@
 #include "constants/battle/battle_controller.h"
 #include "constants/charcode.h"
 #include "constants/heap.h"
+#include "constants/items.h"
 #include "constants/moves.h"
 
 #include "struct_defs/battle_system.h"
@@ -64,9 +65,12 @@
 #include "battle/battle_context.h"
 #include "battle/battle_controller_player.h"
 #include "battle/battle_mon.h"
+#include "battle/battle_system.h"
 
+#include "bag.h"
 #include "bg_window.h"
 #include "font.h"
+#include "item.h"
 #include "message_util.h"
 #include "move_table.h"
 #include "sound_playback.h"
@@ -225,7 +229,81 @@ static const VisibleWildMenuButtonDef sVisibleWildMenuMoveButtons[] = {
 
 #define VISIBLE_WILD_MENU_ACTION_BUTTON_COUNT 4
 #define VISIBLE_WILD_MENU_MOVE_BUTTON_COUNT 5
-#define VISIBLE_WILD_MENU_MAX_BUTTONS 5
+#define VISIBLE_WILD_MENU_MAX_BUTTONS 7 // action 4 / move 5 / ball picker 7
+
+// Phase D: Ball Picker. The 15 Ball items in the Poke Ball pocket, in
+// item order (the sBallThrowGraphics row order, minus Safari and Park,
+// which are not obtainable in the demo). Only Balls with a quantity > 0
+// in the bag are shown.
+static const u16 sVisibleWildMenuBallItems[] = {
+    ITEM_MASTER_BALL, ITEM_ULTRA_BALL, ITEM_GREAT_BALL, ITEM_POKE_BALL,
+    ITEM_NET_BALL, ITEM_DIVE_BALL, ITEM_NEST_BALL, ITEM_REPEAT_BALL,
+    ITEM_TIMER_BALL, ITEM_LUXURY_BALL, ITEM_PREMIER_BALL, ITEM_DUSK_BALL,
+    ITEM_HEAL_BALL, ITEM_QUICK_BALL, ITEM_CHERISH_BALL,
+};
+#define VISIBLE_WILD_MENU_BALL_ITEM_COUNT 15
+#define VISIBLE_WILD_MENU_BALLS_PER_PAGE 4
+#define VISIBLE_WILD_MENU_BALL_PICKER_MAX_BALLS 15
+
+// Ball Picker button defs. The 2x2 ball grid reuses the move grid's
+// geometry (cells 16x7 tiles at y 24..80 and 88..144); the bottom bar
+// (PREV / BACK / NEXT) mirrors the action menu's bottom row
+// (y 152..192). buttonIndex: 0-3 = ball cells, 4 = PREV, 5 = BACK,
+// 6 = NEXT.
+static const VisibleWildMenuButtonDef sVisibleWildMenuBallPickerButtons[] = {
+    { 0, 3, 16, 7, 0 }, // Ball cell 0: x 0..128,   y 24..80
+    { 16, 3, 16, 7, 1 }, // Ball cell 1: x 128..256, y 24..80
+    { 0, 11, 16, 7, 2 }, // Ball cell 2: x 0..128,   y 88..144
+    { 16, 11, 16, 7, 3 }, // Ball cell 3: x 128..256, y 88..144
+    { 0, 19, 10, 5, 4 }, // PREV: x 0..80,    y 152..192
+    { 11, 19, 10, 5, 5 }, // BACK: x 88..168,  y 152..192
+    { 22, 19, 10, 5, 6 }, // NEXT: x 176..256, y 152..192
+};
+
+// Ball Picker touch rects. Rects 0-3 are the ball cells (the move-grid
+// rects), 4 PREV, 5 BACK, 6 NEXT (the action-menu bottom-row rects);
+// terminator top == 0xFF.
+static const TouchScreenRect sVisibleWildMenuBallPickerRects[] = {
+    { 0x18, 0x50, 0x0, 0x80 }, // Ball cell 0
+    { 0x18, 0x50, 0x80, 0xFF }, // Ball cell 1
+    { 0x58, 0x90, 0x0, 0x80 }, // Ball cell 2
+    { 0x58, 0x90, 0x80, 0xFF }, // Ball cell 3
+    { 0x98, 0xC0, 0x0, 0x50 }, // PREV
+    { 0x98, 0xC0, 0x58, 0xA8 }, // BACK
+    { 0x98, 0xC0, 0xB0, 0xFF }, // NEXT
+    { 0xFF, 0x0, 0x0, 0x0 },
+};
+
+// Ball Picker button results (indices into the rects above). 0-3 are
+// ball slots on the current page; 0xFE = PREV page, 0xFD = NEXT page,
+// 0xFF = BACK to the action menu.
+#define VISIBLE_WILD_MENU_BALL_PICKER_PREV 0xFE
+#define VISIBLE_WILD_MENU_BALL_PICKER_NEXT 0xFD
+#define VISIBLE_WILD_MENU_BALL_PICKER_BACK 0xFF
+static const int sVisibleWildMenuBallPickerResults[] = {
+    0, // Ball cell 0
+    1, // Ball cell 1
+    2, // Ball cell 2
+    3, // Ball cell 3
+    VISIBLE_WILD_MENU_BALL_PICKER_PREV,
+    VISIBLE_WILD_MENU_BALL_PICKER_BACK,
+    VISIBLE_WILD_MENU_BALL_PICKER_NEXT,
+};
+
+// Ball Picker D-pad layouts (2 wide x 3 tall). The ball grid is two
+// columns; the bottom row holds the page buttons. When there is only
+// one page there are no PREV/NEXT buttons, so BACK spans the whole
+// bottom row. B also cancels the picker (returns to the action menu).
+static const u8 sVisibleWildMenuBallPickerLayoutMultiPage[3][2] = {
+    { 0x0, 0x1 },
+    { 0x2, 0x3 },
+    { 0x4, 0x6 },
+};
+static const u8 sVisibleWildMenuBallPickerLayoutSinglePage[3][2] = {
+    { 0x0, 0x1 },
+    { 0x2, 0x3 },
+    { 0x5, 0x5 },
+};
 
 // ---------------------------------------------------------------------------
 // Menu state
@@ -234,6 +312,7 @@ static const VisibleWildMenuButtonDef sVisibleWildMenuMoveButtons[] = {
 typedef enum {
     VISIBLE_WILD_MENU_STATE_ACTION = 0,
     VISIBLE_WILD_MENU_STATE_MOVE,
+    VISIBLE_WILD_MENU_STATE_BALL_PICKER, // Phase D: Ball Picker (BAG)
 } VisibleWildMenuState;
 
 typedef struct VisibleWildMenuButton {
@@ -271,6 +350,17 @@ struct VisibleWildMenu {
 
     int chosenMoveSlot; // 0-3, valid when Update returned FIGHT
     u16 chosenMove; // move ID, valid when Update returned FIGHT
+
+    // Phase D: Ball Picker (BAG). ballItems/ballQuantities are the
+    // distinct Ball types in the bag with qty > 0, in
+    // sVisibleWildMenuBallItems order; ballCount is how many there are.
+    // The picker shows VISIBLE_WILD_MENU_BALLS_PER_PAGE per page.
+    u16 ballItems[VISIBLE_WILD_MENU_BALL_PICKER_MAX_BALLS];
+    u16 ballQuantities[VISIBLE_WILD_MENU_BALL_PICKER_MAX_BALLS];
+    int ballCount;
+    int ballPage; // current page, 0-based
+    int ballPageCount; // ceil(ballCount / BALLS_PER_PAGE)
+    u16 chosenBallItem; // Ball item ID, valid when Update returned ITEM
 };
 
 // ---------------------------------------------------------------------------
@@ -446,6 +536,60 @@ static void VisibleWildMenu_DrawButton(VisibleWildMenu *menu, VisibleWildMenuBut
         label = VisibleWildMenu_NewAsciiString(sActionLabels[button->def->buttonIndex]);
         Text_AddPrinterWithParamsAndColor(window, FONT_SYSTEM, label, 8, (pxHeight - 16) / 2, TEXT_SPEED_NO_TRANSFER, labelColor, NULL);
         String_Free(label);
+    } else if (menu->state == VISIBLE_WILD_MENU_STATE_BALL_PICKER) {
+        // Phase D: Ball Picker. Ball cells show "<Ball Name> x<Qty>"
+        // (the name from the game's item table); the bottom bar is
+        // PREV / BACK / NEXT. A ball cell past the page's ball count is
+        // never created, so every cell here has a ball.
+        if (button->def->buttonIndex <= 3) {
+            int ballSlot = menu->ballPage * VISIBLE_WILD_MENU_BALLS_PER_PAGE + button->def->buttonIndex;
+            u16 ballItem = menu->ballItems[ballSlot];
+            u16 qty = menu->ballQuantities[ballSlot];
+            char qtyBuf[8];
+            int qi = 0;
+            int qn = qty;
+            int qj;
+
+            label = String_Init(32, HEAP_ID_BATTLE);
+            Item_LoadName(label, ballItem, HEAP_ID_BATTLE);
+            String_AppendChar(label, CHAR_SPACE);
+            String_AppendChar(label, CHAR_x);
+
+            // Append the quantity as decimal digits.
+            if (qn == 0) {
+                qtyBuf[qi++] = '0';
+            } else {
+                char tmp[8];
+                int ti = 0;
+
+                while (qn > 0) {
+                    tmp[ti++] = (char)('0' + (qn % 10));
+                    qn /= 10;
+                }
+                while (ti > 0) {
+                    qtyBuf[qi++] = tmp[--ti];
+                }
+            }
+            qtyBuf[qi] = '\0';
+
+            for (qj = 0; qj < qi; qj++) {
+                String_AppendChar(label, VisibleWildMenu_AsciiToCharcode(qtyBuf[qj]));
+            }
+
+            Text_AddPrinterWithParamsAndColor(window, FONT_SYSTEM, label, 8, (pxHeight - 16) / 2, TEXT_SPEED_NO_TRANSFER, labelColor, NULL);
+            String_Free(label);
+        } else {
+            static const char *sBallPickerBarLabels[] = {
+                "PREV",
+                "BACK",
+                "NEXT",
+            };
+
+            // buttonIndex 4 = PREV, 5 = BACK, 6 = NEXT.
+            label = VisibleWildMenu_NewAsciiString(sBallPickerBarLabels[button->def->buttonIndex - 4]);
+            Text_AddPrinterWithParamsAndColor(window, FONT_SYSTEM, label, 8, (pxHeight - 16) / 2, TEXT_SPEED_NO_TRANSFER, labelColor, NULL);
+            String_Free(label);
+        }
     } else {
         int slot;
 
@@ -501,6 +645,64 @@ static void VisibleWildMenu_CreateButtons(VisibleWildMenu *menu)
     if (menu->state == VISIBLE_WILD_MENU_STATE_ACTION) {
         defs = sVisibleWildMenuActionButtons;
         count = VISIBLE_WILD_MENU_ACTION_BUTTON_COUNT;
+    } else if (menu->state == VISIBLE_WILD_MENU_STATE_BALL_PICKER) {
+        // Phase D: the picker creates one button per ball cell on this
+        // page, plus BACK, plus PREV/NEXT when there is more than one
+        // page. The defs are assigned by buttonIndex (not creation
+        // order), so build the button-index list first.
+        int buttonIndices[VISIBLE_WILD_MENU_MAX_BUTTONS];
+        int ballsOnPage = menu->ballCount - menu->ballPage * VISIBLE_WILD_MENU_BALLS_PER_PAGE;
+
+        if (ballsOnPage > VISIBLE_WILD_MENU_BALLS_PER_PAGE) {
+            ballsOnPage = VISIBLE_WILD_MENU_BALLS_PER_PAGE;
+        }
+
+        count = 0;
+        for (i = 0; i < ballsOnPage; i++) {
+            buttonIndices[count++] = i; // ball cells 0-3
+        }
+
+        if (menu->ballPageCount > 1) {
+            buttonIndices[count++] = 4; // PREV
+        }
+
+        buttonIndices[count++] = 5; // BACK
+
+        if (menu->ballPageCount > 1) {
+            buttonIndices[count++] = 6; // NEXT
+        }
+
+        menu->numButtons = count;
+        menu->nextBaseTile = 1;
+
+        for (i = 0; i < count; i++) {
+            VisibleWildMenuButton *button = &menu->buttons[i];
+            const VisibleWildMenuButtonDef *def = &sVisibleWildMenuBallPickerButtons[buttonIndices[i]];
+            u16 tiles = (u16)(def->tileWidth * def->tileHeight);
+
+            button->def = def;
+            Window_Add(menu->bgConfig,
+                &button->window,
+                BG_LAYER_SUB_0,
+                def->tileLeft,
+                def->tileTop,
+                def->tileWidth,
+                def->tileHeight,
+                0, // palette slot 0 (the menu palette)
+                menu->nextBaseTile);
+            menu->nextBaseTile += tiles;
+
+            // Window_Add allocates pixels but does not write the tilemap;
+            // PutToTilemap writes the tile indices, and the tilemap transfer
+            // below pushes them to VRAM.
+            Window_PutToTilemap(&button->window);
+        }
+
+        // Push the tilemap for the new windows to VRAM. The buttons are drawn
+        // by VisibleWildMenu_RedrawHighlight (called right after this), which
+        // fills the pixels, prints the labels, and schedules the pixel copy.
+        Bg_ScheduleTilemapTransfer(menu->bgConfig, BG_LAYER_SUB_0);
+        return;
     } else {
         defs = sVisibleWildMenuMoveButtons;
         count = VISIBLE_WILD_MENU_MOVE_BUTTON_COUNT;
@@ -562,6 +764,14 @@ static void VisibleWildMenu_RedrawHighlight(VisibleWildMenu *menu)
 
     if (menu->state == VISIBLE_WILD_MENU_STATE_ACTION) {
         highlighted = sVisibleWildMenuActionLayout[menu->cursorY][menu->cursorX];
+    } else if (menu->state == VISIBLE_WILD_MENU_STATE_BALL_PICKER) {
+        // Phase D: the picker layout depends on the page count (PREV/NEXT
+        // only exist when there is more than one page).
+        if (menu->ballPageCount > 1) {
+            highlighted = sVisibleWildMenuBallPickerLayoutMultiPage[menu->cursorY][menu->cursorX];
+        } else {
+            highlighted = sVisibleWildMenuBallPickerLayoutSinglePage[menu->cursorY][menu->cursorX];
+        }
     } else {
         highlighted = sVisibleWildMenuMoveLayout[menu->cursorY][menu->cursorX];
     }
@@ -601,6 +811,59 @@ static void VisibleWildMenu_SwitchToActionMenu(VisibleWildMenu *menu)
     menu->cursorX = 0;
     menu->cursorY = 0;
     menu->bPressCount = 0;
+    menu->highlightedButton = -1;
+    VisibleWildMenu_CreateButtons(menu);
+    VisibleWildMenu_RedrawHighlight(menu);
+}
+
+// Phase D: scan the bag for the Ball items with a quantity > 0 and
+// rebuild the picker's ball list (in sVisibleWildMenuBallItems order).
+// Returns the number of distinct Ball types found. The picker shows
+// VISIBLE_WILD_MENU_BALLS_PER_PAGE per page.
+static int VisibleWildMenu_ScanBagForBalls(VisibleWildMenu *menu)
+{
+    Bag *bag = BattleSystem_GetBag(menu->battleSys);
+    int i;
+
+    menu->ballCount = 0;
+
+    for (i = 0; i < VISIBLE_WILD_MENU_BALL_ITEM_COUNT; i++) {
+        u16 qty = Bag_GetItemQuantity(bag, sVisibleWildMenuBallItems[i], HEAP_ID_BATTLE);
+
+        if (qty > 0) {
+            menu->ballItems[menu->ballCount] = sVisibleWildMenuBallItems[i];
+            menu->ballQuantities[menu->ballCount] = qty;
+            menu->ballCount++;
+        }
+    }
+
+    menu->ballPageCount = (menu->ballCount + VISIBLE_WILD_MENU_BALLS_PER_PAGE - 1) / VISIBLE_WILD_MENU_BALLS_PER_PAGE;
+    return menu->ballCount;
+}
+
+// Phase D: switch to the Ball Picker (BAG was pressed and the bag has
+// at least one Ball). The ball list is rescanned each time the picker
+// opens, so a Ball consumed by a previous throw is already gone.
+static void VisibleWildMenu_SwitchToBallPicker(VisibleWildMenu *menu)
+{
+    VisibleWildMenu_RemoveButtons(menu);
+    menu->state = VISIBLE_WILD_MENU_STATE_BALL_PICKER;
+    menu->cursorX = 0;
+    menu->cursorY = 0;
+    menu->bPressCount = 0;
+    menu->ballPage = 0;
+    menu->highlightedButton = -1;
+    VisibleWildMenu_CreateButtons(menu);
+    VisibleWildMenu_RedrawHighlight(menu);
+}
+
+// Phase D: rebuild the picker buttons for the current page (after a
+// PREV/NEXT page change). The state and cursor stay in the picker.
+static void VisibleWildMenu_RefreshBallPickerPage(VisibleWildMenu *menu)
+{
+    VisibleWildMenu_RemoveButtons(menu);
+    menu->cursorX = 0;
+    menu->cursorY = 0;
     menu->highlightedButton = -1;
     VisibleWildMenu_CreateButtons(menu);
     VisibleWildMenu_RedrawHighlight(menu);
@@ -756,7 +1019,16 @@ static VisibleWildMenuResult VisibleWildMenu_HandleActionChoice(VisibleWildMenu 
         VisibleWildMenu_SwitchToMoveMenu(menu);
         return VISIBLE_WILD_MENU_WAITING;
 
-    case PLAYER_INPUT_ITEM: // BAG, not in Step 4
+    case PLAYER_INPUT_ITEM: // BAG: Phase D Ball Picker
+        // No Balls in the bag: deny and stay on the Action Menu.
+        if (VisibleWildMenu_ScanBagForBalls(menu) == 0) {
+            VisibleWildMenu_PlayDenySound();
+            return VISIBLE_WILD_MENU_WAITING;
+        }
+
+        VisibleWildMenu_SwitchToBallPicker(menu);
+        return VISIBLE_WILD_MENU_WAITING;
+
     case PLAYER_INPUT_PARTY: // POKEMON, not in Step 4
         VisibleWildMenu_PlayDenySound();
         return VISIBLE_WILD_MENU_WAITING;
@@ -798,6 +1070,51 @@ static VisibleWildMenuResult VisibleWildMenu_HandleMoveChoice(VisibleWildMenu *m
     return VISIBLE_WILD_MENU_FIGHT;
 }
 
+// Phase D: handle one Ball Picker choice (from touch or D-pad A).
+// buttonIndex is the index into sVisibleWildMenuBallPickerRects /
+// Results (0-3 = ball slot on the current page, PREV / BACK / NEXT).
+static VisibleWildMenuResult VisibleWildMenu_HandleBallPickerChoice(VisibleWildMenu *menu, int buttonIndex)
+{
+    int result = sVisibleWildMenuBallPickerResults[buttonIndex];
+    int ballSlot;
+
+    if (result == VISIBLE_WILD_MENU_BALL_PICKER_BACK) {
+        // BACK: return to the Action Menu without consuming a turn.
+        VisibleWildMenu_SwitchToActionMenu(menu);
+        return VISIBLE_WILD_MENU_WAITING;
+    }
+
+    if (result == VISIBLE_WILD_MENU_BALL_PICKER_PREV) {
+        if (menu->ballPage > 0) {
+            menu->ballPage--;
+            VisibleWildMenu_RefreshBallPickerPage(menu);
+        }
+
+        return VISIBLE_WILD_MENU_WAITING;
+    }
+
+    if (result == VISIBLE_WILD_MENU_BALL_PICKER_NEXT) {
+        if (menu->ballPage < menu->ballPageCount - 1) {
+            menu->ballPage++;
+            VisibleWildMenu_RefreshBallPickerPage(menu);
+        }
+
+        return VISIBLE_WILD_MENU_WAITING;
+    }
+
+    // A ball cell: the slot on the current page. A cell past the page's
+    // ball count is never created, so the slot is always in range.
+    ballSlot = menu->ballPage * VISIBLE_WILD_MENU_BALLS_PER_PAGE + result;
+
+    if (ballSlot >= menu->ballCount) {
+        VisibleWildMenu_PlayDenySound();
+        return VISIBLE_WILD_MENU_WAITING;
+    }
+
+    menu->chosenBallItem = menu->ballItems[ballSlot];
+    return VISIBLE_WILD_MENU_ITEM;
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -823,6 +1140,13 @@ VisibleWildMenu *VisibleWildMenu_New(BattleSystem *battleSys, BgConfig *bgConfig
     menu->chosenMoveSlot = 0;
     menu->chosenMove = MOVE_NONE;
 
+    // Phase D: Ball Picker starts empty; the list is scanned when BAG
+    // is pressed.
+    menu->ballCount = 0;
+    menu->ballPage = 0;
+    menu->ballPageCount = 0;
+    menu->chosenBallItem = ITEM_NONE;
+
     // REQUIRED: re-initialize SUB_0 before the first Window_Add.
     // PoketchUnavailableScreen_Exit freed the tilemap buffer, and
     // Window_Add silently returns when it is NULL.
@@ -845,6 +1169,50 @@ VisibleWildMenuResult VisibleWildMenu_Update(VisibleWildMenu *menu)
     int buttonIndex;
 
     GF_ASSERT(menu != NULL);
+
+    if (menu->state == VISIBLE_WILD_MENU_STATE_BALL_PICKER) {
+        // Phase D: Ball Picker. Touch first, D-pad fallback. B or BACK
+        // returns to the Action Menu without consuming a turn.
+        buttonIndex = TouchScreen_CheckRectanglePressed(sVisibleWildMenuBallPickerRects);
+
+        if (buttonIndex != TOUCHSCREEN_INPUT_NONE) {
+            return VisibleWildMenu_HandleBallPickerChoice(menu, buttonIndex);
+        }
+
+        cursor.x = menu->cursorX;
+        cursor.y = menu->cursorY;
+
+        if (menu->ballPageCount > 1) {
+            key = VisibleWildMenu_MoveCursor(&cursor, 2, 3, (const u8 *)sVisibleWildMenuBallPickerLayoutMultiPage);
+        } else {
+            key = VisibleWildMenu_MoveCursor(&cursor, 2, 3, (const u8 *)sVisibleWildMenuBallPickerLayoutSinglePage);
+        }
+
+        if (key == 0) {
+            return VISIBLE_WILD_MENU_WAITING;
+        }
+
+        if (key == PAD_BUTTON_A) {
+            if (menu->ballPageCount > 1) {
+                buttonIndex = sVisibleWildMenuBallPickerLayoutMultiPage[cursor.y][cursor.x];
+            } else {
+                buttonIndex = sVisibleWildMenuBallPickerLayoutSinglePage[cursor.y][cursor.x];
+            }
+
+            return VisibleWildMenu_HandleBallPickerChoice(menu, buttonIndex);
+        }
+
+        if (key == PAD_BUTTON_B) {
+            // B on the picker returns to the Action Menu.
+            VisibleWildMenu_SwitchToActionMenu(menu);
+            return VISIBLE_WILD_MENU_WAITING;
+        }
+
+        menu->cursorX = cursor.x;
+        menu->cursorY = cursor.y;
+        VisibleWildMenu_RedrawHighlight(menu);
+        return VISIBLE_WILD_MENU_WAITING;
+    }
 
     if (menu->state == VISIBLE_WILD_MENU_STATE_ACTION) {
         // Touch first (BattleSystem_MenuInput order).
@@ -935,6 +1303,12 @@ u16 VisibleWildMenu_GetChosenMove(VisibleWildMenu *menu)
 {
     GF_ASSERT(menu != NULL);
     return menu->chosenMove;
+}
+
+u16 VisibleWildMenu_GetChosenBallItem(VisibleWildMenu *menu)
+{
+    GF_ASSERT(menu != NULL);
+    return menu->chosenBallItem;
 }
 
 void VisibleWildMenu_Delete(VisibleWildMenu *menu)

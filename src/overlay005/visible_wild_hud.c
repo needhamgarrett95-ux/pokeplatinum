@@ -7,6 +7,7 @@
 #include "constants/battle.h"
 #include "constants/graphics.h"
 #include "constants/heap.h"
+#include "constants/items.h"
 #include "constants/pokemon.h"
 #include "constants/string.h"
 
@@ -82,7 +83,47 @@ extern const u8 sHealthBoxPartsBitmap[];
 #define VISIBLE_WILD_HUD_PLAYER_X  192
 #define VISIBLE_WILD_HUD_PLAYER_Y  120
 
-#define VISIBLE_WILD_HUD_MAX_SPRITES 2
+#define VISIBLE_WILD_HUD_MAX_SPRITES 3 // 2 healthboxes + 1 Poke Ball (Phase D)
+
+// Phase D: max distinct ball types whose graphics may be loaded in one
+// battle. The manager capacities below allow this many ball resource
+// sets on top of the two healthboxes.
+#define VISIBLE_WILD_HUD_MAX_BALL_TYPES 4
+
+// Phase D: ball throw graphics. Exact copy of sBallThrowGraphics
+// (src/battle_anim/ov12_02235E94.c:125-147), which is static to the
+// battle_anim overlay (overlay 12) and cannot be referenced from here.
+// Each row is {NCGR_lz, NCLR, NCER_lz, NANR_lz} for one ball, in item
+// order (Master, Ultra, Great, Poke, Safari, Net, Dive, Nest, Repeat,
+// Timer, Luxury, Premier, Dusk, Heal, Quick, Cherish, Park, Mud, Bait,
+// Bait). The row index is ballItem - ITEM_MASTER_BALL, matching
+// ov12_02235E94 (which returns ballID - 1 for ballID 1..17). The
+// resource IDs come from res/graphics/battle/sprites.naix (included
+// above), the same NARC the healthboxes load from.
+// clang-format off
+static const int sVisibleWildHudBallThrowGraphics[][4] = {
+    { ball_throws_master_ball_NCGR_lz,  ball_throws_master_ball_NCLR,  ball_throws_shared_cell_NCER_lz_2,  ball_throws_shared_anim_NANR_lz_1          },
+    { ball_throws_ultra_ball_NCGR_lz,   ball_throws_ultra_ball_NCLR,   ball_throws_shared_cell_NCER_lz_3,  ball_throws_shared_anim_NANR_lz_2          },
+    { ball_throws_great_ball_NCGR_lz,   ball_throws_great_ball_NCLR,   ball_throws_shared_cell_NCER_lz_4,  ball_throws_shared_anim_NANR_lz_3          },
+    { ball_throws_poke_ball_NCGR_lz,    ball_throws_poke_ball_NCLR,    ball_throws_shared_cell_NCER_lz_1,  ball_throws_shared_anim_NANR_lz            },
+    { ball_throws_safari_ball_NCGR_lz,  ball_throws_safari_ball_NCLR,  ball_throws_shared_cell_NCER_lz_5,  ball_throws_shared_anim_NANR_lz_4          },
+    { ball_throws_net_ball_NCGR_lz,     ball_throws_net_ball_NCLR,     ball_throws_shared_cell_NCER_lz_6,  ball_throws_shared_anim_NANR_lz_5          },
+    { ball_throws_dive_ball_NCGR_lz,    ball_throws_dive_ball_NCLR,    ball_throws_shared_cell_NCER_lz_7,  ball_throws_shared_anim_NANR_lz_6          },
+    { ball_throws_nest_ball_NCGR_lz,    ball_throws_nest_ball_NCLR,    ball_throws_shared_cell_NCER_lz_8,  ball_throws_shared_anim_NANR_lz_7          },
+    { ball_throws_repeat_ball_NCGR_lz,  ball_throws_repeat_ball_NCLR,  ball_throws_shared_cell_NCER_lz_9,  ball_throws_shared_anim_NANR_lz_8          },
+    { ball_throws_timer_ball_NCGR_lz,   ball_throws_timer_ball_NCLR,   ball_throws_shared_cell_NCER_lz_10, ball_throws_shared_anim_NANR_lz_9          },
+    { ball_throws_luxury_ball_NCGR_lz,  ball_throws_luxury_ball_NCLR,  ball_throws_shared_cell_NCER_lz_11, ball_throws_shared_anim_NANR_lz_10         },
+    { ball_throws_premier_ball_NCGR_lz, ball_throws_premier_ball_NCLR, ball_throws_shared_cell_NCER_lz_12, ball_throws_shared_anim_NANR_lz_11         },
+    { ball_throws_dusk_ball_NCGR_lz,    ball_throws_dusk_ball_NCLR,    ball_throws_shared_cell_NCER_lz_14, ball_throws_quick_dusk_heal_anim_NANR_lz_1 },
+    { ball_throws_heal_ball_NCGR_lz,    ball_throws_heal_ball_NCLR,    ball_throws_shared_cell_NCER_lz_15, ball_throws_quick_dusk_heal_anim_NANR_lz_2 },
+    { ball_throws_quick_ball_NCGR_lz,   ball_throws_quick_ball_NCLR,   ball_throws_shared_cell_NCER_lz_13, ball_throws_quick_dusk_heal_anim_NANR_lz   },
+    { ball_throws_cherish_ball_NCGR_lz, ball_throws_cherish_ball_NCLR, ball_throws_shared_cell_NCER_lz_16, ball_throws_shared_anim_NANR_lz_12         },
+    { ball_throws_park_ball_NCGR_lz,    ball_throws_park_ball_NCLR,    ball_throws_shared_cell_NCER_lz_17, ball_throws_shared_anim_NANR_lz_13         },
+    { ball_throws_mud_NCGR_lz,          ball_throws_mud_NCLR,          ball_throws_mud_cell_NCER_lz,       ball_throws_mud_anim_NANR_lz               },
+    { ball_throws_bait_NCGR_lz,         ball_throws_bait_NCLR,         ball_throws_shared_cell_NCER_lz_18, ball_throws_bait_anim_NANR_lz              },
+    { ball_throws_bait_NCGR_lz,         ball_throws_bait_NCLR,         ball_throws_shared_cell_NCER_lz_18, ball_throws_bait_anim_NANR_lz              },
+};
+// clang-format on
 
 // Healthbox constants (src/battle/healthbox.c).
 #define HEALTHBOX_WINDOW_BLOCK_SIZE   32
@@ -205,6 +246,16 @@ struct VisibleWildHud {
     VisibleWildHudBox enemyBox;
     FontSpecialCharsContext *specialChars;
     BattleContext *battleCtx;
+    // Phase D: on-map Poke Ball sprite for the catch throw. The ball is
+    // created by VisibleWildHud_LoadBall (hidden) and moved/shown by the
+    // driver along the throw arc. ballLoadedItems tracks which ball
+    // types have their NCGR/NCLR/NCER/NANR loaded in the manager (at
+    // most VISIBLE_WILD_HUD_MAX_BALL_TYPES; the resources are freed by
+    // SpriteResourceManager_Cleanup in VisibleWildHud_Delete).
+    ManagedSprite *ballSprite;
+    u16 ballSpriteItem; // the item the current ballSprite was built for
+    u16 ballLoadedItems[VISIBLE_WILD_HUD_MAX_BALL_TYPES];
+    int ballLoadedCount;
 };
 
 // ---------------------------------------------------------------------------
@@ -632,10 +683,10 @@ VisibleWildHud *VisibleWildHud_New(BattleSystem *battleSys)
     // registers a new render surface on the shared OAM manager; it does
     // not reset the field's existing OAM entries.
     MI_CpuClear8(&capacities, sizeof(capacities));
-    capacities.asStruct.charCapacity = 2; // player + enemy NCGR
-    capacities.asStruct.plttCapacity = 1; // shared main palette (20006)
-    capacities.asStruct.cellCapacity = 2; // tall + short NCER
-    capacities.asStruct.animCapacity = 2; // the two single-frame NANRs
+    capacities.asStruct.charCapacity = 2 + VISIBLE_WILD_HUD_MAX_BALL_TYPES; // player + enemy NCGR + up to 4 ball NCGRs (Phase D)
+    capacities.asStruct.plttCapacity = 1 + VISIBLE_WILD_HUD_MAX_BALL_TYPES; // shared main palette (20006) + up to 4 ball palettes (Phase D)
+    capacities.asStruct.cellCapacity = 2 + VISIBLE_WILD_HUD_MAX_BALL_TYPES; // tall + short NCER + up to 4 ball NCERs (Phase D)
+    capacities.asStruct.animCapacity = 2 + VISIBLE_WILD_HUD_MAX_BALL_TYPES; // the two single-frame NANRs + up to 4 ball NANRs (Phase D)
     capacities.asStruct.mcellCapacity = 0;
     capacities.asStruct.manimCapacity = 0;
     SpriteResourceManager_SetCapacities(&hud->spriteManager, &capacities, VISIBLE_WILD_HUD_MAX_SPRITES, HEAP_ID_BATTLE);
@@ -751,6 +802,169 @@ void VisibleWildHud_Update(VisibleWildHud *hud)
     VisibleWildHudBox_Update(hud, &hud->enemyBox);
 }
 
+// Phase D: destroy the ball ManagedSprite (remove it from the
+// SpriteList and free its container). The tile/palette/cell/anim
+// resources stay in the SpriteResourceManager and are freed by Cleanup
+// in VisibleWildHud_Delete; this only removes the sprite object, so a
+// later throw of the same ball type reuses the loaded resources.
+static void VisibleWildHud_DeleteBallSprite(VisibleWildHud *hud)
+{
+    ManagedSprite *ballSprite = hud->ballSprite;
+
+    if (ballSprite == NULL) {
+        return;
+    }
+
+    if (ballSprite->sprite != NULL) {
+        Sprite_Delete(ballSprite->sprite);
+    }
+
+    if (ballSprite->resourceHeaderList != NULL) {
+        Heap_Free(ballSprite->resourceHeaderList->headers);
+        Heap_Free(ballSprite->resourceHeaderList);
+    }
+
+    Heap_Free(ballSprite);
+    hud->ballSprite = NULL;
+    hud->ballSpriteItem = ITEM_NONE;
+}
+
+void VisibleWildHud_LoadBall(VisibleWildHud *hud, u16 ballItem)
+{
+    int i;
+    int ballRow;
+    u16 effectiveItem;
+    NARC *narc;
+    SpriteTemplate template;
+
+    if (hud == NULL) {
+        return;
+    }
+
+    // Already the right ball: nothing to load or rebuild.
+    if (hud->ballSprite != NULL && hud->ballSpriteItem == ballItem) {
+        return;
+    }
+
+    // A different ball is up: remove its sprite (the resources stay
+    // loaded in the manager until Cleanup).
+    if (hud->ballSprite != NULL) {
+        VisibleWildHud_DeleteBallSprite(hud);
+    }
+
+    // Resolve the ball's graphics row. The row index is
+    // ballItem - ITEM_MASTER_BALL (ov12_02235E94); clamp out-of-range
+    // items to the Poke Ball row so a bad item can never index off the
+    // table.
+    ballRow = (int)ballItem - (int)ITEM_MASTER_BALL;
+    if (ballRow < 0 || ballRow >= (int)NELEMS(sVisibleWildHudBallThrowGraphics)) {
+        ballRow = (int)ITEM_POKE_BALL - (int)ITEM_MASTER_BALL;
+    }
+
+    effectiveItem = ballItem;
+
+    // Load this ball type's resources if they are not already loaded.
+    // Loading the same resource id twice GF_ASSERTs (LoadTiles checks
+    // IsIDUnused), so the loaded list is the guard. If the manager is
+    // already holding the maximum distinct ball types, reuse the first
+    // loaded ball's graphics instead of loading a fifth set (the ball
+    // looks like a different type, but the throw never crashes).
+    for (i = 0; i < hud->ballLoadedCount; i++) {
+        if (hud->ballLoadedItems[i] == ballItem) {
+            break;
+        }
+    }
+
+    if (i >= hud->ballLoadedCount) {
+        if (hud->ballLoadedCount >= VISIBLE_WILD_HUD_MAX_BALL_TYPES) {
+            effectiveItem = hud->ballLoadedItems[0];
+            ballRow = (int)effectiveItem - (int)ITEM_MASTER_BALL;
+        } else {
+            narc = NARC_ctor(NARC_INDEX_BATTLE__GRAPHIC__PL_BATT_OBJ, HEAP_ID_BATTLE);
+            GF_ASSERT(narc != NULL);
+
+            SpriteResourceManager_LoadTiles(&hud->spriteManager, narc, sVisibleWildHudBallThrowGraphics[ballRow][0], TRUE, NNS_G2D_VRAM_TYPE_2DMAIN, sVisibleWildHudBallThrowGraphics[ballRow][0]);
+            SpriteResourceManager_LoadPalette(&hud->spriteManager, narc, sVisibleWildHudBallThrowGraphics[ballRow][1], FALSE, 0, NNS_G2D_VRAM_TYPE_2DMAIN, sVisibleWildHudBallThrowGraphics[ballRow][1]);
+            SpriteResourceManager_LoadCell(&hud->spriteManager, narc, sVisibleWildHudBallThrowGraphics[ballRow][2], TRUE, sVisibleWildHudBallThrowGraphics[ballRow][2]);
+            SpriteResourceManager_LoadAnimation(&hud->spriteManager, narc, sVisibleWildHudBallThrowGraphics[ballRow][3], TRUE, sVisibleWildHudBallThrowGraphics[ballRow][3]);
+
+            NARC_dtor(narc);
+
+            hud->ballLoadedItems[hud->ballLoadedCount++] = ballItem;
+        }
+    }
+
+    // Create the ball sprite at the player's screen position (the throw
+    // start); the driver moves it along the arc. The 16x16 cell is
+    // centre-anchored, so the position is the ball's centre. Priority 25
+    // renders it above both healthboxes (23/24). The animation is held
+    // on the first frame (the closed ball) so the throw is a static
+    // ball arcing to the wild, not a cycling animation.
+    MI_CpuClear8(&template, sizeof(template));
+    template.x = 128;
+    template.y = 96;
+    template.z = 0;
+    template.animIdx = 0;
+    template.priority = 25;
+    template.plttIdx = 0;
+    template.vramType = NNS_G2D_VRAM_TYPE_2DMAIN;
+    template.resources[SPRITE_RESOURCE_CHAR] = sVisibleWildHudBallThrowGraphics[ballRow][0];
+    template.resources[SPRITE_RESOURCE_PLTT] = sVisibleWildHudBallThrowGraphics[ballRow][1];
+    template.resources[SPRITE_RESOURCE_CELL] = sVisibleWildHudBallThrowGraphics[ballRow][2];
+    template.resources[SPRITE_RESOURCE_ANIM] = sVisibleWildHudBallThrowGraphics[ballRow][3];
+    template.resources[SPRITE_RESOURCE_MULTI_CELL] = SPRITE_RESOURCE_NONE;
+    template.resources[SPRITE_RESOURCE_MULTI_ANIM] = SPRITE_RESOURCE_NONE;
+    template.bgPriority = 0;
+    template.vramTransfer = FALSE;
+
+    hud->ballSprite = SpriteResourceManager_CreateManagedSprite(&hud->spriteManager, &template);
+    GF_ASSERT(hud->ballSprite != NULL);
+    GF_ASSERT(hud->ballSprite->sprite != NULL);
+    hud->ballSpriteItem = effectiveItem;
+
+    Sprite_SetAnimateFlag(hud->ballSprite->sprite, FALSE);
+    Sprite_SetDrawFlag(hud->ballSprite->sprite, FALSE);
+}
+
+void VisibleWildHud_SetBallPos(VisibleWildHud *hud, int x, int y)
+{
+    VecFx32 pos;
+
+    if (hud == NULL || hud->ballSprite == NULL || hud->ballSprite->sprite == NULL) {
+        return;
+    }
+
+    pos = VecFx32_FromXYZ(x * FX32_ONE, y * FX32_ONE, 0);
+    Sprite_SetPosition(hud->ballSprite->sprite, &pos);
+}
+
+void VisibleWildHud_ShowBall(VisibleWildHud *hud)
+{
+    if (hud == NULL || hud->ballSprite == NULL || hud->ballSprite->sprite == NULL) {
+        return;
+    }
+
+    Sprite_SetDrawFlag(hud->ballSprite->sprite, TRUE);
+}
+
+void VisibleWildHud_HideBall(VisibleWildHud *hud)
+{
+    if (hud == NULL || hud->ballSprite == NULL || hud->ballSprite->sprite == NULL) {
+        return;
+    }
+
+    Sprite_SetDrawFlag(hud->ballSprite->sprite, FALSE);
+}
+
+void VisibleWildHud_UnloadBall(VisibleWildHud *hud)
+{
+    if (hud == NULL) {
+        return;
+    }
+
+    VisibleWildHud_DeleteBallSprite(hud);
+}
+
 void VisibleWildHud_Delete(VisibleWildHud *hud)
 {
     ManagedSprite *playerSprite;
@@ -759,6 +973,12 @@ void VisibleWildHud_Delete(VisibleWildHud *hud)
     if (hud == NULL) {
         return;
     }
+
+    // Phase D: destroy the ball sprite first (Sprite_Delete removes it
+    // from the SpriteList, so the later SpriteList_Delete cannot
+    // double-free). Its tile/palette/cell/anim resources are freed by
+    // Cleanup below, with the healthbox resources.
+    VisibleWildHud_DeleteBallSprite(hud);
 
     // 1. Destroy both HUD Sprite objects. Sprite_Delete removes each from
     // the SpriteList, so the later SpriteList_Delete cannot double-free.

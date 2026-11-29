@@ -30,4 +30,24 @@ void VisibleWildHud_Update(VisibleWildHud *hud);
 // with BattlerData.
 void VisibleWildHud_Delete(VisibleWildHud *hud);
 
+// Phase D: on-map Poke Ball sprite for the catch throw. The ball is a
+// 16x16 2D OBJ on the HUD's SpriteList (the same list as the
+// healthboxes), loaded from NARC_INDEX_BATTLE__GRAPHIC__PL_BATT_OBJ
+// using the ball graphics for the thrown ball item (the replicated
+// sBallThrowGraphics table, indexed by ballItem - ITEM_MASTER_BALL).
+// The ball sprite is created hidden; the driver shows it and moves it
+// along the throw arc. LoadBall/UnloadBall are the driver's throw and
+// catch-resolve hooks; the loaded tile/palette/cell/anim resources stay
+// in the SpriteResourceManager until VisibleWildHud_Delete (Cleanup
+// frees them), so a second throw of the same ball type reuses them.
+// At most 4 distinct ball types are loaded per battle (the manager
+// capacities); a 5th type reuses the first loaded ball's graphics
+// instead of asserting. All functions are no-ops on a NULL hud or when
+// no ball sprite exists (SetBallPos / ShowBall / HideBall).
+void VisibleWildHud_LoadBall(VisibleWildHud *hud, u16 ballItem);
+void VisibleWildHud_SetBallPos(VisibleWildHud *hud, int x, int y);
+void VisibleWildHud_ShowBall(VisibleWildHud *hud);
+void VisibleWildHud_HideBall(VisibleWildHud *hud);
+void VisibleWildHud_UnloadBall(VisibleWildHud *hud);
+
 #endif // POKEPLATINUM_VISIBLE_WILD_HUD_H

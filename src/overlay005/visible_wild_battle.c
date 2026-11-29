@@ -7,17 +7,21 @@
 
 #include "constants/battle.h"
 #include "constants/battle/battle_controller.h"
+#include "constants/battle/battle_script.h"
 #include "constants/charcode.h"
 #include "constants/heap.h"
 #include "constants/items.h"
+#include "constants/map_object.h"
 #include "constants/moves.h"
 #include "constants/pokemon.h"
+#include "constants/rtc.h"
 #include "constants/string.h"
 
 #include "generated/abilities.h"
 
 #include "struct_defs/battle_system.h"
 #include "struct_defs/battler_data.h"
+#include "struct_defs/fraction.h"
 #include "struct_defs/species.h"
 
 #include "battle/battle_context.h"
@@ -26,6 +30,7 @@
 #include "battle/battle_display.h"
 #include "battle/battle_io_command.h"
 #include "battle/battle_lib.h"
+#include "battle/battle_mon.h"
 #include "battle/battle_system.h"
 #include "battle/common.h"
 #include "battle/message_defs.h"
@@ -43,12 +48,17 @@
 #include "global/pm_version.h"
 #include "heap.h"
 #include "item.h"
+#include "map_object.h"
 #include "math_util.h"
 #include "message_util.h"
 #include "overlay005/encounter_effect.h"
+#include "overlay005/visible_wild_spawner.h"
 #include "party.h"
+#include "pc_boxes.h"
+#include "player_avatar.h"
 #include "pokedex.h"
 #include "pokemon.h"
+#include "sound_playback.h"
 #include "string_gf.h"
 #include "trainer_info.h"
 
@@ -91,6 +101,107 @@ enum VisibleWildFeedbackState {
     VISIBLE_WILD_FEEDBACK_DONE,
 };
 
+// Phase D: catch sub-states. The catch runs while the battle is paused
+// at BATTLE_CONTROL_COMMAND_SELECTION_INPUT (the VM is not pumped); the
+// driver owns the throw, the shakes, and the messages. THROW arcs the
+// ball sprite from the player's screen position to the wild's; OPEN
+// hides the wild and plays the open sound; SHAKE wiggles the ball
+// min(shakes, 3) times; the *_MSG states print one FieldMessage each
+// (print + 50-frame beat, like the Step 6 feedback); DONE resolves the
+// catch (caught -> resultMask = CAPTURED_MON; break-free -> consume the
+// turn so the wild acts).
+enum VisibleWildCatchState {
+    VISIBLE_WILD_CATCH_INACTIVE = 0,
+    VISIBLE_WILD_CATCH_THROW,
+    VISIBLE_WILD_CATCH_OPEN,
+    VISIBLE_WILD_CATCH_SHAKE,
+    VISIBLE_WILD_CATCH_CAUGHT_MSG,
+    VISIBLE_WILD_CATCH_DEX_MSG,
+    VISIBLE_WILD_CATCH_PC_MSG,
+    VISIBLE_WILD_CATCH_FREE_MSG,
+    VISIBLE_WILD_CATCH_DONE,
+};
+
+// Phase D: throw / shake timing (frames).
+#define VISIBLE_WILD_CATCH_THROW_FRAMES 20 // ball arc, player -> wild
+#define VISIBLE_WILD_CATCH_OPEN_FRAMES 8 // ball opens, wild hides
+#define VISIBLE_WILD_CATCH_SHAKE_FRAMES 16 // one wiggle (min(shakes, 3))
+#define VISIBLE_WILD_CATCH_MSG_BEAT_FRAMES 50 // FieldMessage beat, like Step 6
+#define VISIBLE_WILD_CATCH_BALL_START_X 128 // player's screen position
+#define VISIBLE_WILD_CATCH_BALL_START_Y 96
+
+// Phase D: ball modifiers. Exact copy of sBasicBallMod
+// (src/battle/battle_script.c:10882-10887), indexed by
+// msgItemTemp - ITEM_ULTRA_BALL (Ultra, Great, Poke, Safari).
+static const u8 sVisibleWildBasicBallMod[] = {
+    20, // ITEM_ULTRA_BALL
+    15, // ITEM_GREAT_BALL
+    10, // ITEM_POKE_BALL
+    15, // ITEM_SAFARI_BALL
+};
+
+// Phase D: Safari catch-rate stages. Exact copy of sSafariCatchRate
+// (src/battle/battle_script.c:10889-10903), indexed by
+// battleCtx->safariCatchStage.
+static const struct Fraction sVisibleWildSafariCatchRate[] = {
+    { 10, 40 },
+    { 10, 35 },
+    { 10, 30 },
+    { 10, 25 },
+    { 10, 20 },
+    { 10, 15 },
+    { 10, 10 },
+    { 15, 10 },
+    { 20, 10 },
+    { 25, 10 },
+    { 30, 10 },
+    { 35, 10 },
+    { 40, 10 },
+};
+
+// Phase D: catch message text fragments, as charcode_t arrays (like the
+// Step 6 fragments) so they can be copied/appended with
+// String_CopyChars / String_AppendChar. The break-free messages match
+// the battle strings (BattleStrings_Text_OhNoThePokemonBrokeFree,
+// _AwwItAppearedToBeCaught, _AarghAlmostHadIt,
+// _ShootItWasSoCloseToo); the 3-shake message is "Shoot!", not "Gah!".
+static const charcode_t sVisibleWildCatchGotchaPrefix[] = {
+    CHAR_G, CHAR_o, CHAR_t, CHAR_c, CHAR_h, CHAR_a, CHAR_EXCLAMATION, CHAR_CR, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchWasCaughtSuffix[] = {
+    CHAR_SPACE, CHAR_w, CHAR_a, CHAR_s, CHAR_SPACE, CHAR_c, CHAR_a, CHAR_u, CHAR_g, CHAR_h, CHAR_t, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchDexSuffix[] = {
+    CHAR_SINGLE_QUOTE_CLOSE, CHAR_s, CHAR_SPACE, CHAR_d, CHAR_a, CHAR_t, CHAR_a, CHAR_SPACE, CHAR_w, CHAR_a, CHAR_s, CHAR_SPACE, CHAR_a, CHAR_d, CHAR_d, CHAR_e, CHAR_d, CHAR_SPACE, CHAR_t, CHAR_o, CHAR_SPACE, CHAR_t, CHAR_h, CHAR_e, CHAR_SPACE, CHAR_P, CHAR_o, CHAR_k, CHAR_E_ACUTE, CHAR_d, CHAR_e, CHAR_x, CHAR_PERIOD, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchPCTransferSuffix[] = {
+    CHAR_SPACE, CHAR_w, CHAR_a, CHAR_s, CHAR_SPACE, CHAR_t, CHAR_r, CHAR_a, CHAR_n, CHAR_s, CHAR_f, CHAR_e, CHAR_r, CHAR_r, CHAR_e, CHAR_d, CHAR_SPACE, CHAR_t, CHAR_o, CHAR_SPACE, CHAR_s, CHAR_o, CHAR_m, CHAR_e, CHAR_o, CHAR_n, CHAR_e, CHAR_SINGLE_QUOTE_CLOSE, CHAR_s, CHAR_SPACE, CHAR_P, CHAR_C, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree0[] = {
+    CHAR_O, CHAR_h, CHAR_COMMA, CHAR_SPACE, CHAR_n, CHAR_o, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree0Line2[] = {
+    CHAR_T, CHAR_h, CHAR_e, CHAR_SPACE, CHAR_P, CHAR_o, CHAR_k, CHAR_E_ACUTE, CHAR_m, CHAR_o, CHAR_n, CHAR_SPACE, CHAR_b, CHAR_r, CHAR_o, CHAR_k, CHAR_e, CHAR_SPACE, CHAR_f, CHAR_r, CHAR_e, CHAR_e, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree1[] = {
+    CHAR_A, CHAR_w, CHAR_w, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree1Line2[] = {
+    CHAR_I, CHAR_t, CHAR_SPACE, CHAR_a, CHAR_p, CHAR_p, CHAR_e, CHAR_a, CHAR_r, CHAR_e, CHAR_d, CHAR_SPACE, CHAR_t, CHAR_o, CHAR_SPACE, CHAR_b, CHAR_e, CHAR_SPACE, CHAR_c, CHAR_a, CHAR_u, CHAR_g, CHAR_h, CHAR_t, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree2[] = {
+    CHAR_A, CHAR_a, CHAR_r, CHAR_g, CHAR_h, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree2Line2[] = {
+    CHAR_A, CHAR_l, CHAR_m, CHAR_o, CHAR_s, CHAR_t, CHAR_SPACE, CHAR_h, CHAR_a, CHAR_d, CHAR_SPACE, CHAR_i, CHAR_t, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree3[] = {
+    CHAR_S, CHAR_h, CHAR_o, CHAR_o, CHAR_t, CHAR_EXCLAMATION, CHAR_EOS
+};
+static const charcode_t sVisibleWildCatchBreakFree3Line2[] = {
+    CHAR_I, CHAR_t, CHAR_SPACE, CHAR_w, CHAR_a, CHAR_s, CHAR_SPACE, CHAR_s, CHAR_o, CHAR_SPACE, CHAR_c, CHAR_l, CHAR_o, CHAR_s, CHAR_e, CHAR_COMMA, CHAR_SPACE, CHAR_t, CHAR_o, CHAR_o, CHAR_EXCLAMATION, CHAR_EOS
+};
+
 // Per-battle working state. Allocated on HEAP_ID_FIELD2 by
 // FieldTask_StartVisibleWildBattle and freed when the pump task returns
 // TRUE. The battle overlay and battle heap are owned by the setup/teardown,
@@ -118,6 +229,27 @@ typedef struct VisibleWildBattle {
     int feedbackTimer; // Phase C Step 6: frames remaining in the 50-frame beat
     int feedbackLevelUpSlot; // Phase C Step 6: next party slot to check for a level-up message
     String *feedbackStr; // Phase C Step 6: current message string (freed after its beat)
+    FieldSystem *fieldSystem; // Phase D: the field system (for the spawner / wild MapObject)
+    // Phase D catch state. catchState is VISIBLE_WILD_CATCH_*; the catch
+    // runs while the battle is paused at COMMAND_SELECTION_INPUT.
+    int catchState;
+    u16 catchBallItem; // the Ball item being thrown (battleCtx->msgItemTemp)
+    int catchShakes; // 0..4 from VisibleWild_CalcCatchShakes (4 = caught)
+    int catchTimer; // frames remaining in the current catch sub-state
+    int catchShakeDone; // shakes completed so far (for the wiggle)
+    int catchBallStartX; // throw arc start (player screen pos)
+    int catchBallStartY;
+    int catchBallEndX; // throw arc end (wild screen pos)
+    int catchBallEndY;
+    int catchArcFrame; // current frame of the throw arc
+    MapObject *catchWildMapObj; // the wild's MapObject (hidden during the catch)
+    BOOL catchWasAlreadyCaught; // species already in the Pokedex before this catch
+    BOOL catchStoredInPC; // TRUE if the caught mon went to the PC (party full)
+    Window catchWindow; // Phase D: FieldMessage window on BG_LAYER_MAIN_3
+    u8 catchPrinter; // printer ID from FieldMessage_Print
+    int catchMsgTimer; // frames remaining in the 50-frame beat
+    BOOL catchMsgPrinted; // TRUE once the current catch message was printed
+    String *catchStr; // current catch message string (freed after its beat)
 } VisibleWildBattle;
 
 // Battler types for a wild single. Mirrors sSingleBattleBattlerTypes
@@ -127,6 +259,11 @@ static const u8 sVisibleWildBattleBattlerTypes[] = {
     BATTLER_TYPE_SOLO_PLAYER,
     BATTLER_TYPE_SOLO_ENEMY
 };
+
+// Forward declarations (defined below, called by the catch state
+// machine which sits earlier in the file).
+static int VisibleWild_CalcCatchShakes(BattleSystem *battleSys, BattleContext *battleCtx);
+static void VisibleWildBattle_InjectWildMove(BattleSystem *battleSys, BattleContext *battleCtx);
 
 // Empirical log for the last headless battle. Lives in overlay5 BSS so it
 // survives the battle; read it with VisibleWildBattle_GetLog().
@@ -329,7 +466,437 @@ static BOOL VisibleWildBattle_FeedbackUpdate(VisibleWildBattle *battle)
     return FALSE;
 }
 
-// Replicate Battle_FindEvolvingPartyMember (src/battle/battle_system.c:824-855).
+// Phase D: build "Gotcha!\n<SPECIES> was caught!" on HEAP_ID_FIELD1.
+// The caller owns the returned String and must free it.
+static String *VisibleWildBattle_BuildGotchaMessage(BattleSystem *battleSys)
+{
+    Pokemon *enemyMon = Party_GetPokemonBySlotIndex(BattleSystem_GetParty(battleSys, BATTLER_ENEMY_1), 0);
+    u16 enemySpecies = Pokemon_GetValue(enemyMon, MON_DATA_SPECIES, NULL);
+    String *speciesStr = MessageUtil_SpeciesName(enemySpecies, HEAP_ID_FIELD1);
+    String *dst = String_Init(64, HEAP_ID_FIELD1);
+
+    VisibleWildBattle_AppendChars(dst, sVisibleWildCatchGotchaPrefix);
+    String_Concat(dst, speciesStr);
+    VisibleWildBattle_AppendChars(dst, sVisibleWildCatchWasCaughtSuffix);
+    String_Free(speciesStr);
+
+    return dst;
+}
+
+// Phase D: build "<SPECIES>'s data was added to the Pokédex." on
+// HEAP_ID_FIELD1. The caller owns the returned String and must free it.
+static String *VisibleWildBattle_BuildDexMessage(BattleSystem *battleSys)
+{
+    Pokemon *enemyMon = Party_GetPokemonBySlotIndex(BattleSystem_GetParty(battleSys, BATTLER_ENEMY_1), 0);
+    u16 enemySpecies = Pokemon_GetValue(enemyMon, MON_DATA_SPECIES, NULL);
+    String *speciesStr = MessageUtil_SpeciesName(enemySpecies, HEAP_ID_FIELD1);
+    String *dst = String_Init(64, HEAP_ID_FIELD1);
+
+    String_Concat(dst, speciesStr);
+    VisibleWildBattle_AppendChars(dst, sVisibleWildCatchDexSuffix);
+    String_Free(speciesStr);
+
+    return dst;
+}
+
+// Phase D: build "<SPECIES> was transferred to someone's PC!" on
+// HEAP_ID_FIELD1. The caller owns the returned String and must free it.
+static String *VisibleWildBattle_BuildPCMessage(BattleSystem *battleSys)
+{
+    Pokemon *enemyMon = Party_GetPokemonBySlotIndex(BattleSystem_GetParty(battleSys, BATTLER_ENEMY_1), 0);
+    u16 enemySpecies = Pokemon_GetValue(enemyMon, MON_DATA_SPECIES, NULL);
+    String *speciesStr = MessageUtil_SpeciesName(enemySpecies, HEAP_ID_FIELD1);
+    String *dst = String_Init(64, HEAP_ID_FIELD1);
+
+    String_Concat(dst, speciesStr);
+    VisibleWildBattle_AppendChars(dst, sVisibleWildCatchPCTransferSuffix);
+    String_Free(speciesStr);
+
+    return dst;
+}
+
+// Phase D: build the shake-specific break-free message on HEAP_ID_FIELD1.
+// shakes is 0-3 (the number of shakes before the wild broke free).
+// The caller owns the returned String and must free it.
+static String *VisibleWildBattle_BuildBreakFreeMessage(int shakes)
+{
+    String *dst = String_Init(64, HEAP_ID_FIELD1);
+
+    switch (shakes) {
+    case 0:
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree0);
+        String_AppendChar(dst, CHAR_CR);
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree0Line2);
+        break;
+
+    case 1:
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree1);
+        String_AppendChar(dst, CHAR_CR);
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree1Line2);
+        break;
+
+    case 2:
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree2);
+        String_AppendChar(dst, CHAR_CR);
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree2Line2);
+        break;
+
+    case 3:
+    default:
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree3);
+        String_AppendChar(dst, CHAR_CR);
+        VisibleWildBattle_AppendChars(dst, sVisibleWildCatchBreakFree3Line2);
+        break;
+    }
+
+    return dst;
+}
+
+// Phase D: store the caught wild in the party (or the PC when the party
+// is full). Mirrors the vanilla SEQ_CATCH_MON_DIDNT_GIVE_NICKNAME /
+// GAVE_NICKNAME block (battle_script.c:10726-10762): Dex flag, catch
+// data, history, capture attempt, then Party_AddPokemon, falling back
+// to the first empty PC box (restoring PP first). The record increment
+// (BattleController_EmitIncrementRecord, RECORD_CAUGHT_POKEMON) is
+// skipped: it emits an IO message, which the headless driver stubs, so
+// the count would not land. Sets battle->catchStoredInPC so the PC
+// transfer message can be printed. The caught mon keeps its species
+// name (no naming screen in Phase D v1).
+static void VisibleWildBattle_StoreCaughtMon(VisibleWildBattle *battle)
+{
+    BattleSystem *battleSys = battle->battleSys;
+    BattleContext *battleCtx = battle->battleCtx;
+    Party *party = BattleSystem_GetParty(battleSys, BATTLER_US);
+    Pokemon *mon = Party_GetPokemonBySlotIndex(BattleSystem_GetParty(battleSys, BATTLER_ENEMY_1), 0);
+
+    BattleSystem_DexFlagCaught(battleSys, BATTLER_ENEMY_1);
+    BattleSystem_SetPokemonCatchData(battleSys, battleCtx, mon);
+    BattleSystem_EnqueuePokemonHistory(battleSys, mon);
+    BattleSystem_InitCaptureAttempt(battleSys, mon);
+
+    if (Party_AddPokemon(party, mon) == TRUE) {
+        battle->catchStoredInPC = FALSE;
+    } else {
+        PCBoxes *pcBoxes = BattleSystem_GetPCBoxes(battleSys);
+        u32 firstEmptyBoxID = PCBoxes_FirstEmptyBox(pcBoxes);
+        int i;
+        int pp;
+
+        PCBoxes_SetCurrentBox(pcBoxes, firstEmptyBoxID);
+
+        for (i = 0; i < LEARNED_MOVES_MAX; i++) {
+            pp = Pokemon_GetValue(mon, MON_DATA_MOVE1_MAX_PP + i, NULL);
+            Pokemon_SetValue(mon, MON_DATA_MOVE1_PP + i, &pp);
+        }
+
+        PCBoxes_TryStoreBoxMonInBox(pcBoxes, firstEmptyBoxID, Pokemon_GetBoxPokemon(mon));
+        battle->catchStoredInPC = TRUE;
+    }
+}
+
+// Phase D: print the current catch message (battle->catchStr) and wait
+// for it to finish printing plus the 50-frame beat. Returns TRUE when
+// the beat is done. The caller sets catchStr before the first call and
+// frees it after this returns TRUE.
+static BOOL VisibleWildBattle_CatchMessageStep(VisibleWildBattle *battle)
+{
+    if (!battle->catchMsgPrinted) {
+        battle->catchPrinter = FieldMessage_Print(&battle->catchWindow, battle->catchStr, battle->battleSys->options, TRUE);
+        battle->catchMsgPrinted = TRUE;
+        return FALSE;
+    }
+
+    if (battle->catchMsgTimer == 0) {
+        if (FieldMessage_FinishedPrinting(battle->catchPrinter)) {
+            battle->catchMsgTimer = VISIBLE_WILD_CATCH_MSG_BEAT_FRAMES;
+        }
+
+        return FALSE;
+    }
+
+    if (--battle->catchMsgTimer <= 0) {
+        battle->catchMsgTimer = 0;
+        battle->catchMsgPrinted = FALSE;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+// Phase D: start a catch. Consumes one Ball from the bag, records the
+// ball item and the shake count, loads the ball sprite, and sets the
+// throw arc endpoints (the player's screen position to the wild's
+// screen position). The wild's screen position is the tile difference
+// from the player (the player is rendered at the screen centre,
+// (128, 96)); the wild is adjacent to the player when the battle
+// starts, so the arc lands on it. Called from the command-selection
+// intercept when the menu returns VISIBLE_WILD_MENU_ITEM.
+static void VisibleWildBattle_StartCatch(VisibleWildBattle *battle, u16 ballItem)
+{
+    BattleSystem *battleSys = battle->battleSys;
+    BattleContext *battleCtx = battle->battleCtx;
+    Bag *bag = BattleSystem_GetBag(battleSys);
+    VisibleWildSpawner *spawner;
+    VisibleWild *wild;
+    int playerX;
+    int playerZ;
+    int wildX;
+    int wildZ;
+
+    // Consume one Ball and record the throw. The bag copy-back in
+    // Teardown persists the consumption.
+    Bag_TryRemoveItem(bag, ballItem, 1, HEAP_ID_BATTLE);
+    battleCtx->msgItemTemp = ballItem;
+    battleSys->ballsThrown++;
+    battle->catchBallItem = ballItem;
+
+    // The defender is the wild (BATTLER_ENEMY_1); CalcCatchShakes reads
+    // battleMons[defender].
+    battleCtx->defender = BATTLER_ENEMY_1;
+    battle->catchShakes = VisibleWild_CalcCatchShakes(battleSys, battleCtx);
+    battle->catchWasAlreadyCaught = BattleSystem_HasCaughtSpecies(battleSys, battleCtx->battleMons[BATTLER_ENEMY_1].species);
+
+    // The wild's MapObject (hidden when the ball opens, re-shown on a
+    // break-free). The spawner is suspended during the battle, so
+    // foughtWildIndex is still valid.
+    battle->catchWildMapObj = NULL;
+    spawner = battle->fieldSystem->visibleWildSpawner;
+    playerX = PlayerAvatar_GetXPos(battle->fieldSystem->playerAvatar);
+    playerZ = PlayerAvatar_GetZPos(battle->fieldSystem->playerAvatar);
+
+    if (spawner != NULL && spawner->foughtWildIndex >= 0 && spawner->foughtWildIndex < VISIBLE_WILD_MAX_COUNT) {
+        wild = &spawner->wilds[spawner->foughtWildIndex];
+        battle->catchWildMapObj = wild->mapObj;
+        wildX = wild->x;
+        wildZ = wild->z;
+    } else {
+        // Fallback (should not happen in a visible-wild battle): the
+        // ball lands on the player's own tile.
+        wildX = playerX;
+        wildZ = playerZ;
+    }
+
+    // Throw arc endpoints. The player is at the screen centre; the
+    // wild's screen position is the tile offset from the player.
+    battle->catchBallStartX = VISIBLE_WILD_CATCH_BALL_START_X;
+    battle->catchBallStartY = VISIBLE_WILD_CATCH_BALL_START_Y;
+    battle->catchBallEndX = VISIBLE_WILD_CATCH_BALL_START_X + (wildX - playerX) * 16;
+    battle->catchBallEndY = VISIBLE_WILD_CATCH_BALL_START_Y + (wildZ - playerZ) * 16;
+
+    // Load the ball sprite (hidden) at the throw start, show it, and
+    // play the throw sound.
+    VisibleWildHud_LoadBall(battle->hud, ballItem);
+    VisibleWildHud_SetBallPos(battle->hud, battle->catchBallStartX, battle->catchBallStartY);
+    VisibleWildHud_ShowBall(battle->hud);
+    Sound_PlayEffect(SEQ_SE_DP_NAGERU_sseq);
+
+    battle->catchArcFrame = 0;
+    battle->catchShakeDone = 0;
+    battle->catchTimer = VISIBLE_WILD_CATCH_THROW_FRAMES;
+    battle->catchMsgTimer = 0;
+    battle->catchMsgPrinted = FALSE;
+    battle->catchStr = NULL;
+    battle->catchStoredInPC = FALSE;
+    battle->catchState = VISIBLE_WILD_CATCH_THROW;
+}
+
+// Phase D: pump the catch state machine one frame. Returns TRUE when
+// the catch is fully resolved (the caller resumes the normal pump);
+// FALSE while the catch is still running. The VM is paused during the
+// catch; the caller feeds the stall detector every catch frame.
+static BOOL VisibleWildBattle_CatchUpdate(VisibleWildBattle *battle)
+{
+    BattleSystem *battleSys = battle->battleSys;
+    BattleContext *battleCtx = battle->battleCtx;
+    int totalShakes;
+
+    switch (battle->catchState) {
+    case VISIBLE_WILD_CATCH_THROW: {
+        // Arc the ball from the player's screen position to the wild's,
+        // with a parabolic peak (the ball rises then falls onto the
+        // wild). The arc is linear in x/y plus a height offset that
+        // peaks mid-flight.
+        int t = battle->catchArcFrame;
+        int total = VISIBLE_WILD_CATCH_THROW_FRAMES;
+        int x = battle->catchBallStartX + (battle->catchBallEndX - battle->catchBallStartX) * t / total;
+        int y = battle->catchBallStartY + (battle->catchBallEndY - battle->catchBallStartY) * t / total;
+        int height = 48 * t * (total - t) / (total * total / 4);
+
+        VisibleWildHud_SetBallPos(battle->hud, x, y - height);
+        battle->catchArcFrame++;
+
+        if (battle->catchArcFrame >= total) {
+            VisibleWildHud_SetBallPos(battle->hud, battle->catchBallEndX, battle->catchBallEndY);
+            battle->catchTimer = VISIBLE_WILD_CATCH_OPEN_FRAMES;
+            battle->catchState = VISIBLE_WILD_CATCH_OPEN;
+        }
+        break;
+    }
+
+    case VISIBLE_WILD_CATCH_OPEN:
+        // The ball opens: hide the wild and play the open sound. The
+        // ball stays on the wild's position.
+        if (battle->catchTimer == VISIBLE_WILD_CATCH_OPEN_FRAMES) {
+            Sound_PlayEffect(SEQ_SE_DP_BOWA4_sseq);
+
+            if (battle->catchWildMapObj != NULL) {
+                MapObject_SetStatusFlagOn(battle->catchWildMapObj, MAP_OBJ_STATUS_HIDE);
+            }
+        }
+
+        if (--battle->catchTimer <= 0) {
+            battle->catchTimer = 0;
+            battle->catchShakeDone = 0;
+            battle->catchState = VISIBLE_WILD_CATCH_SHAKE;
+        }
+        break;
+
+    case VISIBLE_WILD_CATCH_SHAKE: {
+        // Wiggle the ball horizontally min(shakes, 3) times, 16 frames
+        // per shake. The wiggle is a small left/right offset that
+        // alternates each 8 frames. No sound is played per shake (there
+        // is no shake sound constant in the vanilla catch).
+        totalShakes = battle->catchShakes < 3 ? battle->catchShakes : 3;
+
+        if (battle->catchShakeDone < totalShakes) {
+            int shakeFrame = battle->catchTimer % VISIBLE_WILD_CATCH_SHAKE_FRAMES;
+            int offset = (shakeFrame < 8) ? -4 : 4;
+
+            VisibleWildHud_SetBallPos(battle->hud, battle->catchBallEndX + offset, battle->catchBallEndY);
+            battle->catchTimer++;
+
+            if (battle->catchTimer >= VISIBLE_WILD_CATCH_SHAKE_FRAMES) {
+                battle->catchTimer = 0;
+                battle->catchShakeDone++;
+            }
+        } else {
+            // Shakes done. Add the message window and go to the result
+            // message: caught -> Gotcha! (+ Dex / PC); break-free -> the
+            // shake-specific message.
+            FieldMessage_AddWindow(battle->bgConfig, &battle->catchWindow, BG_LAYER_MAIN_3);
+            FieldMessage_DrawWindow(&battle->catchWindow, battleSys->options);
+            battle->catchMsgPrinted = FALSE;
+            battle->catchMsgTimer = 0;
+
+            if (battle->catchShakes >= BALL_3_SHAKES_SUCCESS) {
+                Sound_PlayEffect(SEQ_SE_DP_GETTING_sseq);
+                Sound_PlayBGM(VICTORY_WILD_POKEMON_sseq);
+                battle->catchStr = VisibleWildBattle_BuildGotchaMessage(battleSys);
+                battle->catchState = VISIBLE_WILD_CATCH_CAUGHT_MSG;
+            } else {
+                battle->catchStr = VisibleWildBattle_BuildBreakFreeMessage(battle->catchShakes);
+                battle->catchState = VISIBLE_WILD_CATCH_FREE_MSG;
+            }
+        }
+        break;
+    }
+
+    case VISIBLE_WILD_CATCH_CAUGHT_MSG:
+        if (VisibleWildBattle_CatchMessageStep(battle)) {
+            String_Free(battle->catchStr);
+            battle->catchStr = NULL;
+
+            // Store the mon now (Dex flag, catch data, Party/PC), so
+            // the Dex notice and PC message reflect the real outcome.
+            VisibleWildBattle_StoreCaughtMon(battle);
+
+            if (!battle->catchWasAlreadyCaught) {
+                FieldMessage_DrawWindow(&battle->catchWindow, battleSys->options);
+                battle->catchStr = VisibleWildBattle_BuildDexMessage(battleSys);
+                battle->catchState = VISIBLE_WILD_CATCH_DEX_MSG;
+            } else if (battle->catchStoredInPC) {
+                FieldMessage_DrawWindow(&battle->catchWindow, battleSys->options);
+                battle->catchStr = VisibleWildBattle_BuildPCMessage(battleSys);
+                battle->catchState = VISIBLE_WILD_CATCH_PC_MSG;
+            } else {
+                battle->catchState = VISIBLE_WILD_CATCH_DONE;
+            }
+        }
+        break;
+
+    case VISIBLE_WILD_CATCH_DEX_MSG:
+        if (VisibleWildBattle_CatchMessageStep(battle)) {
+            String_Free(battle->catchStr);
+            battle->catchStr = NULL;
+
+            if (battle->catchStoredInPC) {
+                FieldMessage_DrawWindow(&battle->catchWindow, battleSys->options);
+                battle->catchStr = VisibleWildBattle_BuildPCMessage(battleSys);
+                battle->catchState = VISIBLE_WILD_CATCH_PC_MSG;
+            } else {
+                battle->catchState = VISIBLE_WILD_CATCH_DONE;
+            }
+        }
+        break;
+
+    case VISIBLE_WILD_CATCH_PC_MSG:
+        if (VisibleWildBattle_CatchMessageStep(battle)) {
+            String_Free(battle->catchStr);
+            battle->catchStr = NULL;
+            battle->catchState = VISIBLE_WILD_CATCH_DONE;
+        }
+        break;
+
+    case VISIBLE_WILD_CATCH_FREE_MSG:
+        if (VisibleWildBattle_CatchMessageStep(battle)) {
+            String_Free(battle->catchStr);
+            battle->catchStr = NULL;
+            battle->catchState = VISIBLE_WILD_CATCH_DONE;
+        }
+        break;
+
+    case VISIBLE_WILD_CATCH_DONE: {
+        // Resolve the catch. Remove the message window and the ball
+        // sprite first (both are done either way).
+        FieldMessage_ClearWindow(&battle->catchWindow);
+        Window_Remove(&battle->catchWindow);
+        VisibleWildHud_HideBall(battle->hud);
+        VisibleWildHud_UnloadBall(battle->hud);
+
+        if (battle->catchShakes >= BALL_3_SHAKES_SUCCESS) {
+            // Caught: flag the caught battler, set resultMask =
+            // CAPTURED_MON, and advance to RESULT so Finish + Teardown
+            // run (the Exp gate in Finish covers CAPTURED_MON). The
+            // wild stays hidden (it despawns in the post-battle hook).
+            BattleSystem_SetCaughtBattlerIndex(battleSys, BATTLER_ENEMY_1);
+            battleSys->resultMask = BATTLE_RESULT_CAPTURED_MON;
+            battleCtx->command = BATTLE_CONTROL_RESULT;
+        } else {
+            // Broke free: re-show the wild and consume the player's
+            // turn (PLAYER_INPUT_ITEM + MOVE_END + CALC_TURN_ORDER, the
+            // same pattern as the RUN path), so the wild takes its turn
+            // and the Action Menu reopens. The ball is already gone.
+            if (battle->catchWildMapObj != NULL) {
+                MapObject_SetStatusFlagOff(battle->catchWildMapObj, MAP_OBJ_STATUS_HIDE);
+            }
+
+            battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_SELECTED_COMMAND] = PLAYER_INPUT_ITEM;
+            battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_MOVE_END;
+            battleCtx->attacker = BATTLER_PLAYER_1;
+            battleCtx->defender = BATTLER_ENEMY_1;
+
+            // Wild battler (i = 1): random valid PP move (Step 5 AI).
+            VisibleWildBattle_InjectWildMove(battleSys, battleCtx);
+
+            if (battle->commandSelectionsSeen == 0) {
+                battle->wildStartHP = battleCtx->battleMons[BATTLER_ENEMY_1].curHP;
+            }
+
+            battle->commandSelectionsSeen++;
+            battleCtx->command = BATTLE_CONTROL_CALC_TURN_ORDER;
+        }
+
+        battle->catchState = VISIBLE_WILD_CATCH_INACTIVE;
+        return TRUE;
+    }
+
+    default:
+        battle->catchState = VISIBLE_WILD_CATCH_INACTIVE;
+        return TRUE;
+    }
+
+    return FALSE;
+}
 // It is in the battle overlay, which the driver's Teardown unloads, so the
 // logic is copied here verbatim. It is a consuming iterator over
 // dto->leveledUpMonsMask: each call clears the next set bit and returns the
@@ -552,6 +1119,194 @@ static void VisibleWildBattle_CalcEffortValues(Party *party, int slot, int speci
     SpeciesData_Free(personal);
 }
 
+// Phase D: replicate BattleScript_CalcCatchShakes
+// (src/battle/battle_script.c:10918-11035). It is static to the battle
+// overlay, so it cannot be called from overlay5; the body is copied
+// here verbatim (like the Step 5 CalcEffortValues replication). It uses
+// BattleSystem_RandNext (exported, declared in battle_system.h) and the
+// NitroSDK CP sqrt (CP_SetSqrt32 / CP_WaitSqrt / CP_GetSqrtResult32).
+// Returns 0-4 shakes; 4 (BALL_3_SHAKES_SUCCESS) means the wild is
+// caught. The defender is battleCtx->defender (the wild,
+// BATTLER_ENEMY_1); msgItemTemp is the Ball item ID, set when the
+// player picks a Ball. The Master Ball always succeeds, and
+// BATTLE_TYPE_ALWAYS_CATCH (Pal Park / catch tutorial) always succeeds.
+static int VisibleWild_CalcCatchShakes(BattleSystem *battleSys, BattleContext *battleCtx)
+{
+    if (BattleSystem_GetBattleType(battleSys) & BATTLE_TYPE_ALWAYS_CATCH) {
+        return BALL_3_SHAKES_SUCCESS;
+    }
+
+    u32 speciesMod;
+    if (battleCtx->msgItemTemp == ITEM_SAFARI_BALL) {
+        speciesMod = SpeciesData_GetSpeciesValue(battleCtx->battleMons[battleCtx->defender].species, SPECIES_DATA_CATCH_RATE);
+        speciesMod = speciesMod * sVisibleWildSafariCatchRate[battleCtx->safariCatchStage].numerator / sVisibleWildSafariCatchRate[battleCtx->safariCatchStage].denominator;
+    } else {
+        speciesMod = SpeciesData_GetSpeciesValue(battleCtx->battleMons[battleCtx->defender].species, SPECIES_DATA_CATCH_RATE);
+    }
+
+    u32 ballMod = 10;
+    int type1 = BattleMon_Get(battleCtx, battleCtx->defender, BATTLEMON_TYPE_1, NULL);
+    int type2 = BattleMon_Get(battleCtx, battleCtx->defender, BATTLEMON_TYPE_2, NULL);
+
+    if (battleCtx->msgItemTemp > ITEM_SAFARI_BALL) {
+        switch (battleCtx->msgItemTemp) {
+        case ITEM_NET_BALL:
+            if (type1 == TYPE_WATER || type2 == TYPE_WATER
+                || type1 == TYPE_BUG || type2 == TYPE_BUG) {
+                ballMod = 30;
+            }
+            break;
+
+        case ITEM_DIVE_BALL:
+            if (BattleSystem_GetTerrain(battleSys) == TERRAIN_WATER) {
+                ballMod = 35;
+            }
+            break;
+
+        case ITEM_NEST_BALL:
+            if (battleCtx->battleMons[battleCtx->defender].level < 40) {
+                ballMod = 40 - battleCtx->battleMons[battleCtx->defender].level;
+
+                if (ballMod < 10) {
+                    ballMod = 10;
+                }
+            }
+            break;
+
+        case ITEM_REPEAT_BALL:
+            if (BattleSystem_HasCaughtSpecies(battleSys, battleCtx->battleMons[battleCtx->defender].species) == TRUE) {
+                ballMod = 30;
+            }
+            break;
+
+        case ITEM_TIMER_BALL:
+            ballMod = 10 + battleCtx->totalTurns;
+            if (ballMod > 40) {
+                ballMod = 40;
+            }
+            break;
+
+        case ITEM_DUSK_BALL:
+            if (BattleSystem_GetTime(battleSys) == TIMEOFDAY_NIGHT
+                || BattleSystem_GetTime(battleSys) == TIMEOFDAY_LATE_NIGHT
+                || BattleSystem_GetTerrain(battleSys) == TERRAIN_CAVE) {
+                ballMod = 35;
+            }
+            break;
+
+        case ITEM_QUICK_BALL:
+            if (battleCtx->totalTurns < 1) {
+                ballMod = 40;
+            }
+            break;
+        }
+    } else {
+        ballMod = sVisibleWildBasicBallMod[battleCtx->msgItemTemp - ITEM_ULTRA_BALL];
+    }
+
+    u32 catchRate = (speciesMod * ballMod / 10)
+        * (battleCtx->battleMons[battleCtx->defender].maxHP * 3 - battleCtx->battleMons[battleCtx->defender].curHP * 2)
+        / (battleCtx->battleMons[battleCtx->defender].maxHP * 3);
+
+    if (battleCtx->battleMons[battleCtx->defender].status & (MON_CONDITION_SLEEP | MON_CONDITION_FREEZE)) {
+        catchRate *= 2;
+    }
+
+    if (battleCtx->battleMons[battleCtx->defender].status & (MON_CONDITION_POISON | MON_CONDITION_BURN | MON_CONDITION_PARALYSIS | MON_CONDITION_TOXIC)) {
+        catchRate = catchRate * 15 / 10;
+    }
+
+    int shakes;
+    if (catchRate >= 255) {
+        shakes = BALL_3_SHAKES_SUCCESS;
+    } else {
+        u32 sqrtRate = (0xFF << 16) / catchRate;
+        CP_SetSqrt32(sqrtRate);
+        CP_WaitSqrt();
+
+        sqrtRate = CP_GetSqrtResult32();
+        CP_SetSqrt32(sqrtRate);
+        CP_WaitSqrt();
+
+        catchRate = CP_GetSqrtResult32();
+        catchRate = (0xFFFF << 4) / catchRate;
+
+        for (shakes = 0; shakes < BALL_3_SHAKES_SUCCESS; shakes++) {
+            if (BattleSystem_RandNext(battleSys) >= catchRate) {
+                break;
+            }
+        }
+
+        if (battleCtx->msgItemTemp == ITEM_MASTER_BALL) {
+            shakes = BALL_3_SHAKES_SUCCESS;
+        }
+    }
+
+    return shakes;
+}
+
+// Phase D: compute the capture Exp (gainedExp / sharedExp) for a
+// successful catch. CalcExpGain never runs on a capture (PAYOUT_EXP is
+// set only in BtlCmd_TryFaintMon, battle_script.c:1800, and the catch
+// script subscript_throw_pokeball.s does not trigger Exp), so
+// gainedExp is 0 and the driver computes it here, mirroring
+// BattleScript_CalcExpGain (battle_script.c:2216-2235): exp =
+// baseExp * level / 7, split in half when any party mon holds an Exp
+// Share. Sets battleCtx->faintedMon = BATTLER_ENEMY_1 first, so
+// AwardExpAndEVs resolves sideGetExpMask to the player's side (0).
+// sideGetExpMask[0] IS populated on a capture (BattleSystem_FlagBattlerExpGain
+// runs when a mon participates, not on faint).
+static void VisibleWildBattle_ComputeCaptureExp(BattleSystem *battleSys, BattleContext *battleCtx)
+{
+    Party *party = BattleSystem_GetParty(battleSys, BATTLER_US);
+    u16 enemySpecies = battleCtx->battleMons[BATTLER_ENEMY_1].species;
+    u16 enemyLevel = battleCtx->battleMons[BATTLER_ENEMY_1].level;
+    int totalMonsGainingExp = 0;
+    int totalMonsWithExpShare = 0;
+    int slot;
+    u32 exp;
+
+    battleCtx->faintedMon = BATTLER_ENEMY_1;
+
+    for (slot = 0; slot < Party_GetCurrentCount(party); slot++) {
+        Pokemon *mon = Party_GetPokemonBySlotIndex(party, slot);
+        int itemEffect;
+
+        if (Pokemon_GetValue(mon, MON_DATA_SPECIES, NULL) == 0
+            || Pokemon_GetValue(mon, MON_DATA_HP, NULL) == 0) {
+            continue;
+        }
+
+        if (battleCtx->sideGetExpMask[0] & FlagIndex(slot)) {
+            totalMonsGainingExp++;
+        }
+
+        itemEffect = Item_LoadParam(Pokemon_GetValue(mon, MON_DATA_HELD_ITEM, NULL), ITEM_PARAM_HOLD_EFFECT, HEAP_ID_BATTLE);
+
+        if (itemEffect == HOLD_EFFECT_EXP_SHARE) {
+            totalMonsWithExpShare++;
+        }
+    }
+
+    exp = SpeciesData_GetSpeciesValue(enemySpecies, SPECIES_DATA_BASE_EXP_REWARD) * enemyLevel / 7;
+
+    if (totalMonsWithExpShare > 0) {
+        battleCtx->gainedExp = (exp / 2) / (totalMonsGainingExp > 0 ? totalMonsGainingExp : 1);
+        battleCtx->sharedExp = (exp / 2) / totalMonsWithExpShare;
+    } else {
+        battleCtx->gainedExp = exp / (totalMonsGainingExp > 0 ? totalMonsGainingExp : 1);
+        battleCtx->sharedExp = 0;
+    }
+
+    if (battleCtx->gainedExp < 1) {
+        battleCtx->gainedExp = 1;
+    }
+
+    if (totalMonsWithExpShare > 0 && battleCtx->sharedExp < 1) {
+        battleCtx->sharedExp = 1;
+    }
+}
+
 // Data-only Exp/EV/level-up award (Phase C Step 5). Replicates the data-only
 // half of BattleScript_GetExpTask (SEQ_GET_EXP_START + the level-up and move
 // learning states, battle_script.c:9685+), skipping all display/IO (the
@@ -680,7 +1435,14 @@ static void VisibleWildBattle_Finish(VisibleWildBattle *battle, BOOL turnResolve
 
     // Phase C Step 5: award Exp/EVs/level-ups on a win, before Teardown's
     // Party_Copy. (The Exp gauge and level-up summary are Step 6.)
+    // Phase D: a capture also awards Exp (vanilla's GetExpTask runs on a
+    // capture too). CalcExpGain never runs on a capture, so compute the
+    // capture Exp here first (ComputeCaptureExp sets faintedMon and
+    // gainedExp/sharedExp); on a win the VM already populated them.
     if ((battle->battleSys->resultMask & ~0xC0) == BATTLE_RESULT_WIN) {
+        VisibleWildBattle_AwardExpAndEVs(battle->battleSys, battle->battleCtx);
+    } else if ((battle->battleSys->resultMask & ~0xC0) == BATTLE_RESULT_CAPTURED_MON) {
+        VisibleWildBattle_ComputeCaptureExp(battle->battleSys, battle->battleCtx);
         VisibleWildBattle_AwardExpAndEVs(battle->battleSys, battle->battleCtx);
     }
 }
@@ -783,12 +1545,18 @@ static void VisibleWildBattle_SubmitResult(BattleSystem *battleSys, BattlerData 
 // and cannot be called from here, so the setup is a faithful copy. All
 // display/UI pointers are left NULL: SetupBattleScreen and InitGraphics are
 // never called in the headless flow.
-static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *dto, BgConfig *bgConfig)
+static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldSystem *fieldSystem, FieldBattleDTO *dto)
 {
     int i, slot, gender;
     BattlerInitData battlerInitData;
     Pokemon *mon;
     BattleSystem *battleSys;
+    BgConfig *bgConfig = fieldSystem->bgConfig;
+
+    // Phase D: keep the field system for the spawner / wild MapObject
+    // (the catch hides and re-shows the wild) and the player position
+    // (the throw arc start).
+    battle->fieldSystem = fieldSystem;
 
     // Phase C Step 6: keep the field's BgConfig for the FieldMessage window
     // (the feedback runs on BG_LAYER_MAIN_3 of the field's BgConfig).
@@ -944,7 +1712,8 @@ static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *d
 //   calls LoadFightOverlay(TRUE)), and the headless flow must never call it.
 // - SetScreenColorBrightness: display only.
 // - BattleSystem_SetBurmyForm: Burmy form fixup; no Burmy in the demo party.
-// - BattleSystem_InitCaptureAttempt: catching is Phase D.
+// - BattleSystem_InitCaptureAttempt: called by the Phase D catch store
+//   (VisibleWildBattle_StoreCaughtMon), not here.
 // - Overlay_UnloadByID(overlay11) / (battle_anim): never loaded here.
 static void VisibleWildBattle_Teardown(VisibleWildBattle *battle)
 {
@@ -1028,7 +1797,9 @@ void FieldTask_StartVisibleWildBattle(FieldTask *task, FieldSystem *fieldSystem,
 
     // The menu needs the field's BgConfig (fieldSystem->bgConfig) to draw
     // on BG_LAYER_SUB_0; the rest of the headless setup only needs the DTO.
-    VisibleWildBattle_Setup(battle, dto, fieldSystem->bgConfig);
+    // Phase D: the setup also keeps the field system (spawner / wild
+    // MapObject for the catch).
+    VisibleWildBattle_Setup(battle, fieldSystem, dto);
 
     FieldTask_InitCall(task, FieldTask_VisibleWildBattle, battle);
 }
@@ -1064,6 +1835,26 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
         }
 
         return FALSE;
+    }
+
+    // Phase D: while a catch is running, skip the VM pump (sections 1-5
+    // below) and run only the catch state machine. The battle stays
+    // paused at COMMAND_SELECTION_INPUT and BattleContext_Main is NOT
+    // called. The HUD stays up (the ball sprite is on it) and the stall
+    // detector is fed every catch frame, so the 600-frame stall never
+    // fires while the throw / shakes / messages are showing. When the
+    // catch resolves, CatchUpdate returns TRUE and the normal pump
+    // resumes (a caught battle has command = RESULT; a break-free has
+    // command = CALC_TURN_ORDER).
+    if (battle->catchState != VISIBLE_WILD_CATCH_INACTIVE) {
+        BOOL catchResolved = VisibleWildBattle_CatchUpdate(battle);
+
+        battle->lastProgressFrame = battle->frames;
+        VisibleWildHud_Update(battle->hud);
+
+        if (!catchResolved) {
+            return FALSE;
+        }
     }
 
     // 1. INIT_COMMAND_SELECTION intercept (Phase C Step 4, CRITICAL).
@@ -1109,6 +1900,15 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
         battle->lastProgressFrame = battle->frames;
 
         if (menuResult == VISIBLE_WILD_MENU_WAITING) {
+            skipVM = TRUE;
+        } else if (menuResult == VISIBLE_WILD_MENU_ITEM) {
+            // Phase D: the player picked a Ball from the Ball Picker.
+            // Start the catch (consume the Ball, compute the shakes,
+            // load the ball sprite, arc it to the wild). The catch
+            // state machine runs over the following frames (the top of
+            // this pump); the VM stays paused at COMMAND_SELECTION_INPUT
+            // until it resolves.
+            VisibleWildBattle_StartCatch(battle, VisibleWildMenu_GetChosenBallItem(battle->menu));
             skipVM = TRUE;
         } else if (menuResult == VISIBLE_WILD_MENU_RUN) {
             // RUN (Phase C Step 5): decide the outcome here, with the

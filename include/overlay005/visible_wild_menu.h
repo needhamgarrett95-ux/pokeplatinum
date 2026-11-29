@@ -14,6 +14,7 @@ typedef enum {
     VISIBLE_WILD_MENU_FIGHT, // player picked a move; chosen slot/move are valid
     VISIBLE_WILD_MENU_STRUGGLE, // all 4 moves have 0 PP; driver injects Struggle
     VISIBLE_WILD_MENU_RUN, // player picked RUN; driver sets resultMask = 0x85
+    VISIBLE_WILD_MENU_ITEM, // player picked a Ball; chosen ball item is valid
 } VisibleWildMenuResult;
 
 // Create the on-map fight menu for a headless visible-wild battle.
@@ -36,6 +37,10 @@ VisibleWildMenuResult VisibleWildMenu_Update(VisibleWildMenu *menu);
 // returned VISIBLE_WILD_MENU_FIGHT.
 int VisibleWildMenu_GetChosenMoveSlot(VisibleWildMenu *menu);
 u16 VisibleWildMenu_GetChosenMove(VisibleWildMenu *menu);
+
+// Chosen Ball item ID. Valid only when the last Update returned
+// VISIBLE_WILD_MENU_ITEM (Phase D Ball Picker).
+u16 VisibleWildMenu_GetChosenBallItem(VisibleWildMenu *menu);
 
 // Destroy the menu. Strict teardown order (before Heap_Destroy and
 // Overlay_UnloadByID in VisibleWildBattle_Teardown):
