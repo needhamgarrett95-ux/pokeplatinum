@@ -8,10 +8,16 @@
 #include "constants/battle.h"
 #include "constants/battle/battle_controller.h"
 #include "constants/heap.h"
+#include "constants/items.h"
 #include "constants/moves.h"
+#include "constants/pokemon.h"
+#include "constants/string.h"
+
+#include "generated/abilities.h"
 
 #include "struct_defs/battle_system.h"
 #include "struct_defs/battler_data.h"
+#include "struct_defs/species.h"
 
 #include "battle/battle_context.h"
 #include "battle/battle_controller.h"
@@ -20,15 +26,20 @@
 #include "battle/battle_io_command.h"
 #include "battle/battle_lib.h"
 #include "battle/battle_system.h"
+#include "battle/common.h"
 #include "battle/message_defs.h"
 
 #include "bag.h"
+#include "charcode_util.h"
 #include "field/field_system.h"
 #include "field_battle_data_transfer.h"
 #include "field_task.h"
+#include "flags.h"
 #include "game_overlay.h"
 #include "global/assert.h"
+#include "global/pm_version.h"
 #include "heap.h"
+#include "item.h"
 #include "math_util.h"
 #include "party.h"
 #include "pokedex.h"
@@ -94,6 +105,306 @@ static void VisibleWildBattle_LogOpcode(u8 opcode)
     }
 }
 
+// Replicate BattleSystem_RandNext (src/battle/battle_system.c:1308-1312).
+// It is in the battle overlay and cannot be called from overlay5, so the
+// LCRNG step is copied here verbatim. It advances battleSys->seedRandNext,
+// the SAME seed the battle VM uses, so the RNG stream stays in sync. The
+// driver's Setup sets seedRandNext = dto->seed, matching BattleSys_New.
+static u16 VisibleWild_RandNext(BattleSystem *battleSys)
+{
+    battleSys->seedRandNext = battleSys->seedRandNext * LCRNG_MULTIPLIER + LCRNG_INCREMENT;
+    return (u16)(battleSys->seedRandNext / LCRNG_DIVISOR);
+}
+
+// Replicate Battler_CanEscape (src/battle/battle_lib.c:3269-3308). It is in
+// the battle overlay and cannot be called from overlay5, so the logic is
+// copied here verbatim, with one deliberate omission: the failed-escape
+// record increment (BattleController_EmitIncrementRecord) is skipped
+// headlessly (record-keeping IO message, not battle logic). runAttempts is
+// incremented ONLY on the speed path, matching vanilla.
+// WHY the replication is necessary: the vanilla RUN action
+// (BattleControllerPlayer_FleeCommand, battle_controller_player.c:1989-2025)
+// loads subscript_escape or subscript_escape_failed, and BOTH print
+// messages via PrintMessage -> BattleMessage_Print -> the NULL headless
+// msgLoader, which would crash. The driver must decide the outcome itself.
+static BOOL VisibleWild_CanEscape(BattleSystem *battleSys, BattleContext *battleCtx, int battler)
+{
+    u32 battleType = BattleSystem_GetBattleType(battleSys);
+    int itemEffect = Battler_HeldItemEffect(battleCtx, battler);
+    BOOL result = FALSE;
+
+    if (itemEffect == HOLD_EFFECT_FLEE) {
+        battleCtx->turnFlags[battler].fleeing = 1;
+        result = TRUE;
+    } else if (battleType & BATTLE_TYPE_NO_EXPERIENCE) {
+        result = TRUE;
+    } else if (Battler_Ability(battleCtx, battler) == ABILITY_RUN_AWAY) {
+        battleCtx->turnFlags[battler].fleeing = 2;
+        result = TRUE;
+    } else {
+        if (battleCtx->battleMons[battler].speed < battleCtx->battleMons[battler ^ 1].speed) {
+            u8 escape = battleCtx->battleMons[battler].speed * 128 / battleCtx->battleMons[battler ^ 1].speed + battleCtx->runAttempts * 30;
+
+            if (escape > VisibleWild_RandNext(battleSys) % 256) {
+                result = TRUE;
+            }
+        } else {
+            result = TRUE;
+        }
+
+        // Headless: skip BattleController_EmitIncrementRecord on failure
+        // (record-keeping IO message, not battle logic).
+        battleCtx->runAttempts++;
+    }
+
+    return result;
+}
+
+// Replicate BattleSystem_PokemonIsOT (src/battle/battle_lib.c:6286-6303).
+// It is in the battle overlay and cannot be called from overlay5, so the
+// logic is copied here verbatim. There is no ID getter on TrainerInfo; the
+// OT check reads the ID, gender, and name from battleSys->trainerInfo.
+static BOOL VisibleWild_PokemonIsOT(BattleSystem *battleSys, Pokemon *mon)
+{
+    TrainerInfo *trInfo = battleSys->trainerInfo[BATTLER_US];
+    u32 trID = TrainerInfo_ID(trInfo);
+    u32 trGender = TrainerInfo_Gender(trInfo);
+    const charcode_t *trName = TrainerInfo_Name(trInfo);
+    charcode_t monOTName[TRAINER_NAME_LEN + 1];
+
+    Pokemon_GetValue(mon, MON_DATA_OT_NAME, monOTName);
+
+    if (trID == Pokemon_GetValue(mon, MON_DATA_OT_ID, NULL)
+        && trGender == Pokemon_GetValue(mon, MON_DATA_OT_GENDER, NULL)
+        && CharCode_CompareNumChars(trName, monOTName, TRAINER_NAME_LEN) == 0) {
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+// Replicate BattleScript_CalcEffortValues (src/battle/battle_script.c:10228-10330).
+// It is static to the battle overlay and cannot be called from overlay5, so
+// the logic is copied here verbatim. It is data-only (no display calls): it
+// adds the defeated species' EV yields (plus Power item bonuses from
+// ITEM_PARAM_EFFECT_PARAM, Pokerus x2, and Macho Brace x2) to the mon's EV
+// fields, capped at MAX_EVS_ALL_STATS (510) total and MAX_EVS_SINGLE_STAT
+// (255) per stat. The caller passes the defeated mon's species and form
+// (from battleMons[faintedMon]).
+static void VisibleWildBattle_CalcEffortValues(Party *party, int slot, int species, int form)
+{
+    // must declare C89-style to match
+    int stat;
+    s16 tmp = 0;
+    u8 curEVs[STAT_MAX];
+    u16 sumEVs;
+    u16 item;
+    int itemEffect;
+    int itemPower;
+    SpeciesData *personal = SpeciesData_FromMonForm(species, form, HEAP_ID_BATTLE);
+    Pokemon *mon = Party_GetPokemonBySlotIndex(party, slot);
+    item = Pokemon_GetValue(mon, MON_DATA_HELD_ITEM, NULL);
+    itemEffect = Item_LoadParam(item, ITEM_PARAM_HOLD_EFFECT, HEAP_ID_BATTLE);
+    itemPower = Item_LoadParam(item, ITEM_PARAM_EFFECT_PARAM, HEAP_ID_BATTLE);
+    sumEVs = 0;
+
+    for (stat = 0; stat < STAT_MAX; stat++) {
+        curEVs[stat] = Pokemon_GetValue(mon, MON_DATA_HP_EV + stat, NULL);
+        sumEVs += curEVs[stat];
+    }
+
+    for (stat = 0; stat < STAT_MAX; stat++) {
+        if (sumEVs >= MAX_EVS_ALL_STATS) {
+            break;
+        }
+
+        switch (stat) {
+        case STAT_HP:
+            tmp = SpeciesData_GetValue(personal, SPECIES_DATA_EV_HP_YIELD);
+            if (itemEffect == HOLD_EFFECT_LVLUP_HP_EV_UP) {
+                tmp += itemPower;
+            }
+            break;
+
+        case STAT_ATTACK:
+            tmp = SpeciesData_GetValue(personal, SPECIES_DATA_EV_ATK_YIELD);
+            if (itemEffect == HOLD_EFFECT_LVLUP_ATK_EV_UP) {
+                tmp += itemPower;
+            }
+            break;
+
+        case STAT_DEFENSE:
+            tmp = SpeciesData_GetValue(personal, SPECIES_DATA_EV_DEF_YIELD);
+            if (itemEffect == HOLD_EFFECT_LVLUP_DEF_EV_UP) {
+                tmp += itemPower;
+            }
+            break;
+
+        case STAT_SPEED:
+            tmp = SpeciesData_GetValue(personal, SPECIES_DATA_EV_SPEED_YIELD);
+            if (itemEffect == HOLD_EFFECT_LVLUP_SPEED_EV_UP) {
+                tmp += itemPower;
+            }
+            break;
+
+        case STAT_SPECIAL_ATTACK:
+            tmp = SpeciesData_GetValue(personal, SPECIES_DATA_EV_SP_ATK_YIELD);
+            if (itemEffect == HOLD_EFFECT_LVLUP_SPATK_EV_UP) {
+                tmp += itemPower;
+            }
+            break;
+
+        case STAT_SPECIAL_DEFENSE:
+            tmp = SpeciesData_GetValue(personal, SPECIES_DATA_EV_SP_DEF_YIELD);
+            if (itemEffect == HOLD_EFFECT_LVLUP_SPDEF_EV_UP) {
+                tmp += itemPower;
+            }
+            break;
+        }
+
+        if (Pokemon_HasPokerus(party, FlagIndex(slot))) {
+            tmp *= 2;
+        }
+
+        if (itemEffect == HOLD_EFFECT_EVS_UP_SPEED_DOWN) {
+            tmp *= 2;
+        }
+
+        // Don't let the sum of all EVs exceed the sum max
+        if (sumEVs + tmp > MAX_EVS_ALL_STATS) {
+            tmp -= sumEVs + tmp - MAX_EVS_ALL_STATS;
+        }
+
+        // Don't let the sum of EVs for this stat exceed the stat-local max
+        if (curEVs[stat] + tmp > MAX_EVS_SINGLE_STAT) {
+            tmp -= curEVs[stat] + tmp - MAX_EVS_SINGLE_STAT;
+        }
+
+        curEVs[stat] += tmp;
+        sumEVs += tmp;
+        Pokemon_SetValue(mon, MON_DATA_HP_EV + stat, &curEVs[stat]);
+    }
+
+    SpeciesData_Free(personal);
+}
+
+// Data-only Exp/EV/level-up award (Phase C Step 5). Replicates the data-only
+// half of BattleScript_GetExpTask (SEQ_GET_EXP_START + the level-up and move
+// learning states, battle_script.c:9685+), skipping all display/IO (the
+// victory jingle, the "{0} gained {1} Exp. Points!" message, the gauge
+// animation, the level-up summary, and the move-forget prompt). Runs in
+// Finish, before the Party_Copy in Teardown, so the DTO gets the updated
+// party. BtlCmd_CalcExpGain already ran headlessly during subscript_grant_exp
+// and populated battleCtx->gainedExp / sharedExp; BattleContext_Init does
+// NOT clear them, so they are still set here. No BattleSystem_ReloadPokemon
+// is needed: the copy-back reads the Party, not battleMons (verified: the
+// vanilla copy-back battle_main.c:680-790 has zero battleMons reads).
+static void VisibleWildBattle_AwardExpAndEVs(BattleSystem *battleSys, BattleContext *battleCtx)
+{
+    Party *party = BattleSystem_GetParty(battleSys, BATTLER_US);
+    int battler = (battleCtx->faintedMon >> 1) & 1; // side with the fainted mon (0 = player, in a wild single)
+    int expBattler = 0; // side gaining Exp (player)
+    int slot;
+
+    for (slot = 0; slot < Party_GetCurrentCount(party); slot++) {
+        Pokemon *mon = Party_GetPokemonBySlotIndex(party, slot);
+        int item;
+        int itemEffect;
+        u32 totalExp = 0;
+
+        if (Pokemon_GetValue(mon, MON_DATA_SPECIES, NULL) == 0
+            || Pokemon_GetValue(mon, MON_DATA_HP, NULL) == 0
+            || Pokemon_GetValue(mon, MON_DATA_LEVEL, NULL) == MAX_POKEMON_LEVEL) {
+            continue;
+        }
+
+        item = Pokemon_GetValue(mon, MON_DATA_HELD_ITEM, NULL);
+        itemEffect = Item_LoadParam(item, ITEM_PARAM_HOLD_EFFECT, HEAP_ID_BATTLE);
+
+        if (battleCtx->sideGetExpMask[battler] & FlagIndex(slot)) {
+            totalExp = battleCtx->gainedExp;
+        }
+
+        if (itemEffect == HOLD_EFFECT_EXP_SHARE) {
+            totalExp += battleCtx->sharedExp;
+        }
+
+        if (itemEffect == HOLD_EFFECT_EXP_UP) {
+            totalExp = totalExp * 150 / 100;
+        }
+
+        if (BattleSystem_GetBattleType(battleSys) & BATTLE_TYPE_TRAINER) {
+            totalExp = totalExp * 150 / 100;
+        }
+
+        if (VisibleWild_PokemonIsOT(battleSys, mon) == FALSE) {
+            if (Pokemon_GetValue(mon, MON_DATA_LANGUAGE, NULL) != gGameLanguage) {
+                totalExp = totalExp * 170 / 100;
+            } else {
+                totalExp = totalExp * 150 / 100;
+            }
+        }
+
+        // A mon that is neither a participant nor an Exp Share holder gains
+        // nothing; vanilla's GetExpTask never visits it (its slot scan only
+        // finds Exp Share holders and sideGetExpMask members). Skip it
+        // entirely (no Exp, no EVs, no level-ups).
+        if (totalExp == 0) {
+            continue;
+        }
+
+        {
+            u32 newExp = Pokemon_GetValue(mon, MON_DATA_EXPERIENCE, NULL) + totalExp;
+
+            if (slot == battleCtx->selectedPartySlot[expBattler]) {
+                battleCtx->battleMons[expBattler].exp = newExp;
+            }
+
+            Pokemon_SetValue(mon, MON_DATA_EXPERIENCE, &newExp);
+        }
+
+        VisibleWildBattle_CalcEffortValues(party, slot, battleCtx->battleMons[battleCtx->faintedMon].species, battleCtx->battleMons[battleCtx->faintedMon].formNum);
+
+        // Level-up loop. Pokemon_ShouldLevelUp bumps MON_DATA_LEVEL each
+        // time it returns TRUE, so this handles multi-level jumps from a
+        // single KO. The levelUpMons flag is set once per level gained, as
+        // in vanilla; Teardown's BattleContext_Get(BATTLECTX_LEVEL_UP_MONS)
+        // records it in dto->leveledUpMonsMask.
+        while (Pokemon_ShouldLevelUp(mon)) {
+            int learnsetIndex = 0;
+            u16 move;
+
+            Pokemon_UpdateFriendship(mon, FRIENDSHIP_EVENT_LEVEL_UP, battleSys->mapHeader);
+            Pokemon_CalcStats(mon);
+
+            battleCtx->levelUpMons |= FlagIndex(slot);
+
+            // Move learning: auto-learn if a slot is free, skip if full.
+            // A move-forget prompt is Step 6/polish.
+            while (TRUE) {
+                u16 result = Pokemon_LevelUpMove(mon, &learnsetIndex, &move);
+
+                if (result == LEARNSET_NO_MOVE_TO_LEARN) {
+                    break;
+                } else if (result == LEARNSET_MOVE_ALREADY_KNOWN) {
+                    continue;
+                } else if (result == LEARNSET_ALL_SLOTS_FILLED) {
+                    // Skip: do not overwrite existing moves silently.
+                    break;
+                } else {
+                    // Default: the move was written into an open slot by
+                    // Pokemon_AddMove. Continue in case multiple moves are
+                    // learned at this level.
+                    continue;
+                }
+            }
+        }
+
+        // Vanilla GetExpTask clears this mon's sideGetExpMask flag when done.
+        battleCtx->sideGetExpMask[battler] &= (FlagIndex(slot) ^ 0xFFFFFFFF);
+    }
+}
+
 // Record the proof outcome in the log. Called once, just before teardown.
 static void VisibleWildBattle_Finish(VisibleWildBattle *battle, BOOL turnResolved, BOOL finished)
 {
@@ -102,24 +413,50 @@ static void VisibleWildBattle_Finish(VisibleWildBattle *battle, BOOL turnResolve
     sVisibleWildBattleLog.turnResolved = turnResolved;
     sVisibleWildBattleLog.finished = finished;
     sVisibleWildBattleLog.frames = battle->frames;
+
+    // Phase C Step 5: award Exp/EVs/level-ups on a win, before Teardown's
+    // Party_Copy. (The Exp gauge and level-up summary are Step 6.)
+    if ((battle->battleSys->resultMask & ~0xC0) == BATTLE_RESULT_WIN) {
+        VisibleWildBattle_AwardExpAndEVs(battle->battleSys, battle->battleCtx);
+    }
 }
 
-// First move slot with PP left. The struggling case (no move has PP) is out
-// of scope for Step 1 (the lead has PP); fail loudly rather than injecting
-// a bogus move.
-static int VisibleWildBattle_FirstMoveSlot(BattleContext *battleCtx, int battler)
+// Wild move AI (Phase C Step 5, option (a)): random valid PP move. This is a
+// v1 SIMPLIFICATION, not a vanilla match: vanilla wilds use the full
+// TrainerAI_Main scoring (trainer_ai.c:258), which lives in the trainer_ai
+// overlay and cannot be loaded while the map is up. Wilds carry no AI-flags
+// field. Injects the wild's battlerActions for this turn (FIGHT + the
+// chosen move, or Struggle if no move has PP).
+static void VisibleWildBattle_InjectWildMove(BattleSystem *battleSys, BattleContext *battleCtx)
 {
+    int validSlots[LEARNED_MOVES_MAX];
+    int validCount = 0;
     int slot;
 
     for (slot = 0; slot < LEARNED_MOVES_MAX; slot++) {
-        if (battleCtx->battleMons[battler].moves[slot] != 0
-            && battleCtx->battleMons[battler].ppCur[slot] > 0) {
-            return slot;
+        if (battleCtx->battleMons[BATTLER_ENEMY_1].moves[slot] != MOVE_NONE
+            && battleCtx->battleMons[BATTLER_ENEMY_1].ppCur[slot] > 0) {
+            validSlots[validCount++] = slot;
         }
     }
 
-    GF_ASSERT(FALSE);
-    return 0;
+    if (validCount == 0) {
+        // 0 PP on every move: Struggle. Set the struggling flag AND inject
+        // FIGHT; the move is resolved via moveTemp = MOVE_STRUGGLE
+        // (battle_controller_player.c:1866-1867).
+        battleCtx->turnFlags[BATTLER_ENEMY_1].struggling = TRUE;
+        battleCtx->moveSlot[BATTLER_ENEMY_1] = 0;
+        battleCtx->moveSelected[BATTLER_ENEMY_1] = MOVE_STRUGGLE;
+    } else {
+        int chosen = validSlots[VisibleWild_RandNext(battleSys) % validCount];
+
+        battleCtx->moveSlot[BATTLER_ENEMY_1] = chosen;
+        battleCtx->moveSelected[BATTLER_ENEMY_1] = battleCtx->battleMons[BATTLER_ENEMY_1].moves[chosen];
+    }
+
+    battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_SELECTED_COMMAND] = PLAYER_INPUT_FIGHT;
+    battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_FIGHT;
+    battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_CHOOSE_TARGET] = BATTLER_PLAYER_1;
 }
 
 // Replicate BtlIOCmd_SubmitResult (src/battle/battle_io_command.c:907-949).
@@ -469,13 +806,12 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
 
     // 2. Command-selection intercept (Phase C Step 4). The player's choice
     // now comes from the on-map menu (touch first, D-pad fallback) instead
-    // of the Step 1/2 auto-injection; the wild battler (i = 1) still gets
-    // the auto-injection (first move with PP) until Step 5 replaces it
-    // with the AI. While the menu is waiting, the battle stays paused at
-    // COMMAND_SELECTION_INPUT and BattleContext_Main is NOT called (the
-    // vanilla command-selection handler would run and read the nonexistent
-    // battle subscreen). The stall detector is fed every waiting frame so
-    // it never fires while the player is choosing.
+    // of the Step 1/2 auto-injection; the wild battler (i = 1) gets the
+    // Step 5 random-AI injection. While the menu is waiting, the battle
+    // stays paused at COMMAND_SELECTION_INPUT and BattleContext_Main is NOT
+    // called (the vanilla command-selection handler would run and read the
+    // nonexistent battle subscreen). The stall detector is fed every
+    // waiting frame so it never fires while the player is choosing.
     if (battleCtx->command == BATTLE_CONTROL_COMMAND_SELECTION_INPUT) {
         VisibleWildMenuResult menuResult = VisibleWildMenu_Update(battle->menu);
 
@@ -485,16 +821,46 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
         if (menuResult == VISIBLE_WILD_MENU_WAITING) {
             skipVM = TRUE;
         } else if (menuResult == VISIBLE_WILD_MENU_RUN) {
-            // RUN: set resultMask = PLAYER_FLED | TRY_FLEE (0x85). Do NOT
-            // set command = CALC_TURN_ORDER: BattleContext_Main forces
-            // command = BATTLE_CONTROL_RESULT when resultMask != 0 and
-            // TRY_FLEE_WAIT is clear, and HandleResult's TRY_FLEE branch
-            // ends the fight. (0x85 & 0x3F = 0x05 = PLAYER_FLED after the
-            // teardown's copy-back mask.)
-            battleSys->resultMask = VISIBLE_WILD_FLEE_RESULT_MASK;
-        } else {
-            int wildSlot = VisibleWildBattle_FirstMoveSlot(battleCtx, BATTLER_ENEMY_1);
+            // RUN (Phase C Step 5): decide the outcome here, with the
+            // replicated escape check. The vanilla RUN action loads
+            // subscript_escape / subscript_escape_failed, and BOTH print
+            // messages via the NULL headless msgLoader, so the driver must
+            // NOT let the VM run it.
+            if (VisibleWild_CanEscape(battleSys, battleCtx, BATTLER_PLAYER_1)) {
+                // Escaped: set resultMask = PLAYER_FLED | TRY_FLEE (0x85)
+                // and advance to RESULT directly. BattleContext_Main would
+                // force RESULT anyway (resultMask != 0, TRY_FLEE_WAIT clear),
+                // but setting it directly is cleaner. HandleResult's TRY_FLEE
+                // branch ends the fight. (0x85 & 0x3F = 0x05 = PLAYER_FLED
+                // after the teardown's copy-back mask.)
+                battleSys->resultMask = VISIBLE_WILD_FLEE_RESULT_MASK;
+                battleCtx->command = BATTLE_CONTROL_RESULT;
+            } else {
+                // Failed escape: the player's turn is consumed (MOVE_END is
+                // vanilla's own "done" marker), and the wild attacks. Set
+                // attacker/defender so MoveEnd's RecoverStatusByAbility
+                // checks see the right mon (in vanilla FleeCommand sets
+                // attacker = the runner).
+                battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_SELECTED_COMMAND] = PLAYER_INPUT_RUN;
+                battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_MOVE_END;
+                battleCtx->attacker = BATTLER_PLAYER_1;
+                battleCtx->defender = BATTLER_ENEMY_1;
 
+                // Wild battler (i = 1): random valid PP move (Step 5 AI).
+                VisibleWildBattle_InjectWildMove(battleSys, battleCtx);
+
+                // Record the wild's HP at the first injection only, so the
+                // log's wildHPDecreased compares the end HP against the
+                // battle-start HP instead of the HP at the last turn's
+                // injection.
+                if (battle->commandSelectionsSeen == 0) {
+                    battle->wildStartHP = battleCtx->battleMons[BATTLER_ENEMY_1].curHP;
+                }
+
+                battle->commandSelectionsSeen++;
+                battleCtx->command = BATTLE_CONTROL_CALC_TURN_ORDER;
+            }
+        } else {
             if (menuResult == VISIBLE_WILD_MENU_STRUGGLE) {
                 // 0 PP on every move: Struggle. Set the struggling flag AND
                 // inject FIGHT + CALC_TURN_ORDER; the move is resolved via
@@ -512,13 +878,8 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
             battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_FIGHT;
             battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_CHOOSE_TARGET] = BATTLER_ENEMY_1;
 
-            // Wild battler (i = 1): auto-inject the first move with PP, as
-            // Steps 1-2 did. Step 5 replaces this with the AI.
-            battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_SELECTED_COMMAND] = PLAYER_INPUT_FIGHT;
-            battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_FIGHT;
-            battleCtx->moveSlot[BATTLER_ENEMY_1] = wildSlot;
-            battleCtx->moveSelected[BATTLER_ENEMY_1] = battleCtx->battleMons[BATTLER_ENEMY_1].moves[wildSlot];
-            battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_CHOOSE_TARGET] = BATTLER_PLAYER_1;
+            // Wild battler (i = 1): random valid PP move (Step 5 AI).
+            VisibleWildBattle_InjectWildMove(battleSys, battleCtx);
 
             // Record the wild's HP at the first injection only, so the log's
             // wildHPDecreased compares the end HP against the battle-start HP
