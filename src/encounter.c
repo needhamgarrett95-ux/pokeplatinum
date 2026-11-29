@@ -397,7 +397,7 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
         // Visible-wild fight (Phase C Step 0): the map stays up, so there is
         // no FinishMap here. Wait in this state until the bottom screen is
         // fully shut down; by then overlay7, the Poketch slot, and any
-        // active Poketch app are all unloaded, so [0x0224AAE0, 0x02280560)
+        // active Poketch app are all unloaded, so [0x0224B520, 0x02280FC0)
         // is clear for the battle overlay. Only then advance to State 2.
         if (fieldSystem->visibleWildSpawner != NULL && fieldSystem->visibleWildSpawner->battleActive) {
             if (FieldSystem_IsBottomScreenDone(fieldSystem)) {
