@@ -15,6 +15,7 @@
 #include "field/field_system.h"
 #include "overlay005/ov5_021D5BC0.h"
 #include "overlay005/visible_wild_spawner.h"
+#include "overlay005/visible_wild_battle.h"
 #include "overlay006/roamer_after_battle.h"
 #include "overlay006/wild_encounters.h"
 #include "savedata/save_table.h"
@@ -411,7 +412,16 @@ static BOOL FieldTask_WildEncounter(FieldTask *task)
         break;
 
     case 2:
-        CallBattleTask(task, encounter->dto);
+        // Visible-wild fight (Phase C Step 1): drive the battle headlessly
+        // on the map instead of starting the battle application. The driver
+        // lives in overlay5 (resident) and returns TRUE to State 3 when one
+        // turn has resolved or the battle has ended. Vanilla battles still
+        // go through CallBattleTask.
+        if (fieldSystem->visibleWildSpawner != NULL && fieldSystem->visibleWildSpawner->battleActive) {
+            FieldTask_StartVisibleWildBattle(task, fieldSystem, encounter->dto);
+        } else {
+            CallBattleTask(task, encounter->dto);
+        }
         encounter->state++;
         break;
 
