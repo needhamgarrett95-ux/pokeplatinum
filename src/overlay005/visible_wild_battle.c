@@ -1,4 +1,5 @@
 #include "overlay005/visible_wild_battle.h"
+#include "overlay005/visible_wild_hud.h"
 
 #include <nitro.h>
 #include <string.h>
@@ -42,6 +43,7 @@ typedef struct VisibleWildBattle {
     FieldBattleDTO *dto;
     BattleSystem *battleSys;
     BattleContext *battleCtx;
+    VisibleWildHud *hud; // on-map HP bar HUD (Phase C Step 3); NULL until setup creates it
     int frames;
     int lastProgressFrame; // last frame the VM made any progress
     int prevCommand; // battleCtx->command on the last progress frame
@@ -306,6 +308,12 @@ static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *d
 
     BattleSystem_InitPartyOrder(battleSys, battleSys->battleCtx);
     battleSys->battleInitialized = 1;
+
+    // Phase C Step 3: create the on-map HP bar HUD now that battleMons are
+    // populated. The HUD owns two healthbox sprites on the field's main
+    // OAM plus a dedicated SpriteList; it is destroyed by the teardown.
+    battle->hud = VisibleWildHud_New(battleSys);
+    GF_ASSERT(battle->hud != NULL);
 }
 
 // Headless teardown: replicate the data-only half of
@@ -327,6 +335,12 @@ static void VisibleWildBattle_Teardown(VisibleWildBattle *battle)
     int battlerId;
     BattleSystem *battleSys = battle->battleSys;
     FieldBattleDTO *dto = battle->dto;
+
+    // Phase C Step 3: destroy the HUD first (Sprite_Delete both sprites,
+    // SpriteList_Delete + ResetChar/PlttTransferList, free the buffers),
+    // before the copy-back and before Heap_Destroy + Overlay_UnloadByID.
+    VisibleWildHud_Delete(battle->hud);
+    battle->hud = NULL;
 
     dto->seed = battleSys->seedDTO;
     dto->battleStatusMask = battleSys->battleStatusMask;
@@ -488,6 +502,11 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
             battleCtx->ioBuffer[i][0] = 0;
         }
     }
+
+    // 3b. Phase C Step 3: pump the HUD (SpriteList_Update + per-frame
+    // curHP change polling). This is the ONLY HUD redraw trigger; the HUD
+    // never triggers off an IO opcode.
+    VisibleWildHud_Update(battle->hud);
 
     // 4. Progress tracking: a command change or an HP change also counts.
     if (battleCtx->command != battle->prevCommand
