@@ -1,5 +1,6 @@
 #include "overlay005/visible_wild_battle.h"
 #include "overlay005/visible_wild_hud.h"
+#include "overlay005/visible_wild_menu.h"
 
 #include <nitro.h>
 #include <string.h>
@@ -22,6 +23,7 @@
 #include "battle/message_defs.h"
 
 #include "bag.h"
+#include "field/field_system.h"
 #include "field_battle_data_transfer.h"
 #include "field_task.h"
 #include "game_overlay.h"
@@ -44,6 +46,7 @@ typedef struct VisibleWildBattle {
     BattleSystem *battleSys;
     BattleContext *battleCtx;
     VisibleWildHud *hud; // on-map HP bar HUD (Phase C Step 3); NULL until setup creates it
+    VisibleWildMenu *menu; // on-map fight menu (Phase C Step 4); NULL until setup creates it
     int frames;
     int lastProgressFrame; // last frame the VM made any progress
     int prevCommand; // battleCtx->command on the last progress frame
@@ -179,7 +182,7 @@ static void VisibleWildBattle_SubmitResult(BattleSystem *battleSys, BattlerData 
 // and cannot be called from here, so the setup is a faithful copy. All
 // display/UI pointers are left NULL: SetupBattleScreen and InitGraphics are
 // never called in the headless flow.
-static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *dto)
+static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *dto, BgConfig *bgConfig)
 {
     int i, slot, gender;
     BattlerInitData battlerInitData;
@@ -314,6 +317,14 @@ static void VisibleWildBattle_Setup(VisibleWildBattle *battle, FieldBattleDTO *d
     // OAM plus a dedicated SpriteList; it is destroyed by the teardown.
     battle->hud = VisibleWildHud_New(battleSys);
     GF_ASSERT(battle->hud != NULL);
+
+    // Phase C Step 4: create the on-map fight menu on the bottom (touch)
+    // screen, now that battleMons are populated (the menu reads the lead's
+    // moves and PP). The Poketch is already shut down (State 1 polled
+    // IsBottomScreenDone), so the menu's Bg_InitFromTemplate for SUB_0
+    // runs against a free sub screen. Destroyed by the teardown.
+    battle->menu = VisibleWildMenu_New(battleSys, bgConfig);
+    GF_ASSERT(battle->menu != NULL);
 }
 
 // Headless teardown: replicate the data-only half of
@@ -335,6 +346,13 @@ static void VisibleWildBattle_Teardown(VisibleWildBattle *battle)
     int battlerId;
     BattleSystem *battleSys = battle->battleSys;
     FieldBattleDTO *dto = battle->dto;
+
+    // Phase C Step 4: destroy the menu first (Window_Remove every button
+    // window, Bg_ClearTilemap + Bg_FreeTilemapBuffer on SUB_0), before the
+    // copy-back and before Heap_Destroy + Overlay_UnloadByID. State 3's
+    // FieldSystem_InitBottomScreen re-initializes SUB_0 from scratch.
+    VisibleWildMenu_Delete(battle->menu);
+    battle->menu = NULL;
 
     // Phase C Step 3: destroy the HUD first (Sprite_Delete both sprites,
     // SpriteList_Delete + ResetChar/PlttTransferList, free the buffers),
@@ -394,10 +412,6 @@ void FieldTask_StartVisibleWildBattle(FieldTask *task, FieldSystem *fieldSystem,
 {
     VisibleWildBattle *battle;
 
-    // All battle inputs come from the DTO; the FieldSystem is not needed by
-    // the headless setup.
-    (void)fieldSystem;
-
     // Fresh log for this battle, so a stale log from an earlier battle
     // cannot be mistaken for this one's opcodes.
     MI_CpuClear8(&sVisibleWildBattleLog, sizeof(sVisibleWildBattleLog));
@@ -407,7 +421,9 @@ void FieldTask_StartVisibleWildBattle(FieldTask *task, FieldSystem *fieldSystem,
     MI_CpuClear8(battle, sizeof(VisibleWildBattle));
     battle->dto = dto;
 
-    VisibleWildBattle_Setup(battle, dto);
+    // The menu needs the field's BgConfig (fieldSystem->bgConfig) to draw
+    // on BG_LAYER_SUB_0; the rest of the headless setup only needs the DTO.
+    VisibleWildBattle_Setup(battle, dto, fieldSystem->bgConfig);
 
     FieldTask_InitCall(task, FieldTask_VisibleWildBattle, battle);
 }
@@ -419,48 +435,111 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
     BattleContext *battleCtx = battle->battleCtx;
     int i;
     BOOL finished;
+    BOOL skipVM = FALSE;
 
     battle->frames++;
 
-    // 1. Command-selection intercept. Bypass the vanilla handler entirely
-    // so BattleSystem_LoadFightOverlay(battleSys, FALSE) never runs: it
-    // would load battle_anim at 0x0221FEA0, inside resident overlay5, and
-    // assert (the Step 0 LoadFightOverlay catch).
-    if (battleCtx->command == BATTLE_CONTROL_COMMAND_SELECTION_INPUT) {
-        // Phase C Step 2: no early return. The Step 1 driver returned TRUE
-        // after one turn (commandSelectionsSeen >= 1); Step 2 keeps
-        // injecting moves and pumping BattleContext_Main across turns until
-        // the battle ends (finished == TRUE at END_WAIT). Only the finished
-        // path below tears down and returns TRUE.
-        // Inject FIGHT + the first move with PP for both battlers, then jump
-        // straight to turn order. Injecting for the wild battler (i = 1) is
-        // a Step 1 proof shortcut; the real wild move selection from the AI
-        // is Phase C Step 5.
+    // 1. INIT_COMMAND_SELECTION intercept (Phase C Step 4, CRITICAL).
+    // Replicate BattleControllerPlayer_InitCommandSelection
+    // (battle_controller_player.c:269-283) data-only, and SKIP
+    // BattleSystem_LoadFightOverlay(battleSys, TRUE) (:281): it would load
+    // trainer_ai at 0x0221FF20, inside resident overlay5, and assert
+    // (CanOverlayBeLoaded GF_ASSERT). This runs BEFORE BattleContext_Main
+    // and BEFORE the COMMAND_SELECTION_INPUT check below, because
+    // InitCommandSelection is what sets command = COMMAND_SELECTION_INPUT.
+    // All fields are accessible from overlay5 (curCommandState
+    // battle_context.h:129, recordedCommandFlags :315, moveEffectsTemp/Mask
+    // battle_mon.h:127-128, commandSelectionFlags struct_defs/battle_system.h:130).
+    if (battleCtx->command == BATTLE_CONTROL_INIT_COMMAND_SELECTION) {
         for (i = 0; i < battleSys->maxBattlers; i++) {
-            int slot = VisibleWildBattle_FirstMoveSlot(battleCtx, i);
-
-            battleCtx->battlerActions[i][BATTLE_ACTION_SELECTED_COMMAND] = PLAYER_INPUT_FIGHT;
-            battleCtx->battlerActions[i][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_FIGHT;
-            battleCtx->moveSlot[i] = slot;
-            battleCtx->moveSelected[i] = battleCtx->battleMons[i].moves[slot];
-            battleCtx->battlerActions[i][BATTLE_ACTION_CHOOSE_TARGET] = (i == 0) ? BATTLER_ENEMY_1 : BATTLER_PLAYER_1;
+            battleCtx->curCommandState[i] = 0;
+            battleCtx->battleMons[i].moveEffectsTemp = battleCtx->battleMons[i].moveEffectsMask;
+            battleCtx->recordedCommandFlags[i] = 0;
         }
 
-        // Record the wild's HP at the first injection only, so the log's
-        // wildHPDecreased compares the end HP against the battle-start HP
-        // instead of the HP at the last turn's injection.
-        if (battle->commandSelectionsSeen == 0) {
-            battle->wildStartHP = battleCtx->battleMons[BATTLER_ENEMY_1].curHP;
-        }
+        // Replicates BattleSystem_SetCommandSelectionFlags(battleSys, 0)
+        // (battle_system.c:1137-1140), a trivial setter in the battle
+        // overlay, so the field is set directly.
+        battleSys->commandSelectionFlags = 0;
 
-        battle->commandSelectionsSeen++;
-        battleCtx->command = BATTLE_CONTROL_CALC_TURN_ORDER;
+        // NOTE: BattleSystem_LoadFightOverlay(battleSys, TRUE) is
+        // deliberately SKIPPED (see above).
+        battleCtx->command = BATTLE_CONTROL_COMMAND_SELECTION_INPUT;
     }
 
-    // 2. Pump the VM once per frame.
-    finished = BattleContext_Main(battleSys, battleCtx);
+    // 2. Command-selection intercept (Phase C Step 4). The player's choice
+    // now comes from the on-map menu (touch first, D-pad fallback) instead
+    // of the Step 1/2 auto-injection; the wild battler (i = 1) still gets
+    // the auto-injection (first move with PP) until Step 5 replaces it
+    // with the AI. While the menu is waiting, the battle stays paused at
+    // COMMAND_SELECTION_INPUT and BattleContext_Main is NOT called (the
+    // vanilla command-selection handler would run and read the nonexistent
+    // battle subscreen). The stall detector is fed every waiting frame so
+    // it never fires while the player is choosing.
+    if (battleCtx->command == BATTLE_CONTROL_COMMAND_SELECTION_INPUT) {
+        VisibleWildMenuResult menuResult = VisibleWildMenu_Update(battle->menu);
 
-    // 3. Empirical IO dispatch + ring drain. The display handlers only do
+        // Waiting on the player is not a stall.
+        battle->lastProgressFrame = battle->frames;
+
+        if (menuResult == VISIBLE_WILD_MENU_WAITING) {
+            skipVM = TRUE;
+        } else if (menuResult == VISIBLE_WILD_MENU_RUN) {
+            // RUN: set resultMask = PLAYER_FLED | TRY_FLEE (0x85). Do NOT
+            // set command = CALC_TURN_ORDER: BattleContext_Main forces
+            // command = BATTLE_CONTROL_RESULT when resultMask != 0 and
+            // TRY_FLEE_WAIT is clear, and HandleResult's TRY_FLEE branch
+            // ends the fight. (0x85 & 0x3F = 0x05 = PLAYER_FLED after the
+            // teardown's copy-back mask.)
+            battleSys->resultMask = VISIBLE_WILD_FLEE_RESULT_MASK;
+        } else {
+            int wildSlot = VisibleWildBattle_FirstMoveSlot(battleCtx, BATTLER_ENEMY_1);
+
+            if (menuResult == VISIBLE_WILD_MENU_STRUGGLE) {
+                // 0 PP on every move: Struggle. Set the struggling flag AND
+                // inject FIGHT + CALC_TURN_ORDER; the move is resolved via
+                // moveTemp = MOVE_STRUGGLE (battle_controller_player.c:1866-1867).
+                battleCtx->turnFlags[BATTLER_PLAYER_1].struggling = TRUE;
+                battleCtx->moveSlot[BATTLER_PLAYER_1] = 0;
+                battleCtx->moveSelected[BATTLER_PLAYER_1] = MOVE_STRUGGLE;
+            } else {
+                // FIGHT: inject the player's menu choice.
+                battleCtx->moveSlot[BATTLER_PLAYER_1] = VisibleWildMenu_GetChosenMoveSlot(battle->menu);
+                battleCtx->moveSelected[BATTLER_PLAYER_1] = VisibleWildMenu_GetChosenMove(battle->menu);
+            }
+
+            battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_SELECTED_COMMAND] = PLAYER_INPUT_FIGHT;
+            battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_FIGHT;
+            battleCtx->battlerActions[BATTLER_PLAYER_1][BATTLE_ACTION_CHOOSE_TARGET] = BATTLER_ENEMY_1;
+
+            // Wild battler (i = 1): auto-inject the first move with PP, as
+            // Steps 1-2 did. Step 5 replaces this with the AI.
+            battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_SELECTED_COMMAND] = PLAYER_INPUT_FIGHT;
+            battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_PICK_COMMAND] = BATTLE_CONTROL_FIGHT;
+            battleCtx->moveSlot[BATTLER_ENEMY_1] = wildSlot;
+            battleCtx->moveSelected[BATTLER_ENEMY_1] = battleCtx->battleMons[BATTLER_ENEMY_1].moves[wildSlot];
+            battleCtx->battlerActions[BATTLER_ENEMY_1][BATTLE_ACTION_CHOOSE_TARGET] = BATTLER_PLAYER_1;
+
+            // Record the wild's HP at the first injection only, so the log's
+            // wildHPDecreased compares the end HP against the battle-start HP
+            // instead of the HP at the last turn's injection.
+            if (battle->commandSelectionsSeen == 0) {
+                battle->wildStartHP = battleCtx->battleMons[BATTLER_ENEMY_1].curHP;
+            }
+
+            battle->commandSelectionsSeen++;
+            battleCtx->command = BATTLE_CONTROL_CALC_TURN_ORDER;
+        }
+    }
+
+    // 3. Pump the VM once per frame (skipped while the menu is waiting).
+    if (skipVM) {
+        finished = FALSE;
+    } else {
+        finished = BattleContext_Main(battleSys, battleCtx);
+    }
+
+    // 4. Empirical IO dispatch + ring drain. The display handlers only do
     // visual work and then clear data[0] themselves, so the stub is: log
     // the opcode, then clear data[0]. The VM self-paces via
     // battleProgressFlag; there is no server-side completion ack.
@@ -503,12 +582,12 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
         }
     }
 
-    // 3b. Phase C Step 3: pump the HUD (SpriteList_Update + per-frame
+    // 4b. Phase C Step 3: pump the HUD (SpriteList_Update + per-frame
     // curHP change polling). This is the ONLY HUD redraw trigger; the HUD
     // never triggers off an IO opcode.
     VisibleWildHud_Update(battle->hud);
 
-    // 4. Progress tracking: a command change or an HP change also counts.
+    // 5. Progress tracking: a command change or an HP change also counts.
     if (battleCtx->command != battle->prevCommand
         || battleCtx->battleMons[BATTLER_PLAYER_1].curHP != battle->prevPlayerHP
         || battleCtx->battleMons[BATTLER_ENEMY_1].curHP != battle->prevWildHP) {
@@ -518,7 +597,7 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
         battle->prevWildHP = battleCtx->battleMons[BATTLER_ENEMY_1].curHP;
     }
 
-    // 5. Battle ended (BattleContext_Main returned TRUE at END_WAIT).
+    // 6. Battle ended (BattleContext_Main returned TRUE at END_WAIT).
     if (finished) {
         VisibleWildBattle_Finish(battle, battle->commandSelectionsSeen >= 1, TRUE);
         VisibleWildBattle_Teardown(battle);
@@ -526,7 +605,7 @@ BOOL FieldTask_VisibleWildBattle(FieldTask *task)
         return TRUE;
     }
 
-    // 6. Stall: no progress for VISIBLE_WILD_BATTLE_STALL_FRAMES. Record
+    // 7. Stall: no progress for VISIBLE_WILD_BATTLE_STALL_FRAMES. Record
     // the stall point in the log, then fail loudly. This is the go/no-go
     // failure: the VM cannot be driven headlessly past this point.
     if (battle->frames - battle->lastProgressFrame > VISIBLE_WILD_BATTLE_STALL_FRAMES) {
