@@ -16,6 +16,7 @@
 
 #include "battle/battle_context.h"
 #include "battle/battle_mon.h"
+#include "struct_defs/battle_system.h"
 
 #include "bg_window.h"
 #include "font_special_chars.h"
